@@ -692,6 +692,11 @@ Returns the mobile-authenticator status via `ITwoFactorService/QueryStatus` as
 added), and the rest of Steam's fields. For Steam's can-trade verdict (Steam Guard / new-device holds
 included) use `getWebTradeEligibility()`.
 
+### getEmail()
+
+Returns the account's email address as a `Promise<string>`, scraped from the store's `/account/`
+page (Contact Info block). Throws `SteamSessionExpiredError` if Steam redirects to the login page.
+
 ### community.ensureApiKey(\[domain])
 
 - `domain` — Optional hostname for the key (default `"assetpay.gg"`).

@@ -8,6 +8,7 @@ import { checkCommunityError, httpError } from "../http/checkers.js";
 import type { HttpClient } from "../http/HttpClient.js";
 import { inventoryFailureError } from "../http/tradePageError.js";
 import type { WebApiClient } from "../http/webApi.js";
+import { decodeEntities } from "../market/history.js";
 import {
   type EconItem,
   parseInventory,
@@ -164,6 +165,20 @@ export class CommunityNamespace {
     });
     if (!body.response) throw new SteamError("Malformed two-factor status response", { body });
     return body.response;
+  }
+
+  // The account's email address, scraped from the store's /account/ page (Contact Info block).
+  async getEmail(): Promise<string> {
+    await this.session.getAccessToken();
+    const res = await this.http.get<string>(`${URLS.store}/account/`, { responseType: "text" });
+    if (res.statusCode !== 200) throw httpError(res);
+    const html = res.body;
+    checkCommunityError(html);
+    // Matched on the value, not the "Email address:" label, which is localized.
+    const match = html.match(/<span class="account_data_field">\s*([^<\s]+@[^<\s]+)\s*<\/span>/);
+    if (!match?.[1])
+      throw new SteamError("Failed to parse the email address from the account page");
+    return decodeEntities(match[1]);
   }
 
   // Existing Web API key, else register one (auto-confirms via identitySecret). null if ineligible.
