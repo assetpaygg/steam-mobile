@@ -20,17 +20,23 @@ import {
 import type {
   RawCancelBuyOrderResponse,
   RawCreateBuyOrderResponse,
+  RawMarketActionBuyOrderRow,
+  RawMarketActionBuyOrdersPage,
+  RawMarketActionHistoryEvent,
+  RawMarketActionHistoryPage,
+  RawMarketActionListingRow,
+  RawMarketActionListingsPage,
+  RawMarketActionResponse,
   RawMarketBuyOrder,
-  RawMarketHistoryResponse,
   RawMarketListing,
   RawMarketSearchResponse,
   RawMarketSearchResult,
   RawMarketWalletInfo,
-  RawMyListingsResponse,
   RawOrderbookData,
   RawPriceHistoryPoint,
   RawPriceHistoryResponse,
   RawSellItemResponse,
+  RawUserBillingInfo,
   RawWalletDetails,
 } from "../core/types.js";
 import { httpError } from "../http/checkers.js";
@@ -42,9 +48,13 @@ import {
 } from "../http/HttpClient.js";
 import type { WebApiClient } from "../http/webApi.js";
 import type { SessionManager } from "../session/SessionManager.js";
-import { type MarketHistory, parseMarketHistory, priceTextCurrency } from "./history.js";
+import { type MarketHistory, parseMarketActionHistory } from "./history.js";
 
-const LISTINGS_PAGE_SIZE = 100;
+// /market/actions paging: the first page is 50 rows, every later one 25 (Steam refuses any other).
+const ACTION_FIRST_PAGE = 50;
+const ACTION_PAGE = 25;
+// A bound on one paged read (~10k rows), so a server that never says "no more" cannot loop forever.
+const ACTION_MAX_PAGES = 400;
 const MARKET_REFERER = `${URLS.community}/market/`;
 // A listing's currencyid is 2000 + the seller's wallet currency (2001 = USD, 2003 = EUR).
 const LISTING_CURRENCY_BASE = 2000;
@@ -180,100 +190,85 @@ export class MarketNamespace {
     return body.response;
   }
 
-  // g_rgWalletInfo from the market page: the fee parameters (wallet_fee_percent,
-  // wallet_publisher_fee_percent_default, wallet_fee_minimum, wallet_fee_base) and the balance caps
-  // (wallet_max_balance, wallet_trade_max_balance), all in the wallet currency. Only from a page
-  // rendered for THIS account (a logged-out page carries a default USD wallet), and it never teaches
-  // the currency - a known one must match it.
+  // The wallet's fee parameters (wallet_fee_percent, wallet_publisher_fee_percent_default,
+  // wallet_fee_minimum, wallet_fee_base) and balance caps (wallet_max_balance,
+  // wallet_trade_max_balance), in the wallet currency: QueryUserBillingInfo's wallet_info, the old
+  // market page's g_rgWalletInfo. It never teaches the currency - a known one must match it.
   async getMarketWalletInfo(options: MarketCallOptions = {}): Promise<RawMarketWalletInfo> {
-    await this.session.getAccessToken();
-    const res = await this.http.get(`${URLS.community}/market/`, requestControl(options));
-    if (res.statusCode !== 200) throw httpError(res);
-    const pageSteamId = res.body.match(/g_steamID\s*=\s*"(\d+)"/)?.[1];
-    if (pageSteamId !== this.session.steamID.getSteamID64()) {
-      throw new SteamSessionExpiredError("market page was not rendered for this account");
-    }
-    const match = res.body.match(/g_rgWalletInfo\s*=\s*(\{[^;]*?\});/);
-    if (!match?.[1]) throw new SteamError("g_rgWalletInfo not found on the market page");
-    let info: RawMarketWalletInfo;
-    try {
-      info = JSON.parse(match[1]) as RawMarketWalletInfo;
-    } catch {
-      throw new SteamError("g_rgWalletInfo on the market page is not valid JSON");
+    const body = await this.marketAction<RawUserBillingInfo>("QueryUserBillingInfo", [], options);
+    const info = body.wallet_info;
+    if (body.success !== true || !info || typeof info !== "object") {
+      throw new SteamError("QueryUserBillingInfo carried no wallet info", { body });
     }
     const currency = Number(info.wallet_currency);
     if (this.currency !== undefined && currency !== this.currency) {
-      throw new CurrencyMismatchError(this.currency, currency, "g_rgWalletInfo");
+      throw new CurrencyMismatchError(this.currency, currency, "wallet_info");
     }
     return info;
   }
 
-  // All active listings, paginated. Buy orders and listings awaiting confirmation ride whole on
-  // every page, so they're taken from the first. currency defaults to walletCurrency (null = do not
-  // send one and skip the currency checks). Listings are deduplicated by listingid.
+  // All listings (active, awaiting confirmation, on hold) and buy orders, every page. currency
+  // defaults to walletCurrency (null = skip the currency checks). Listings are deduplicated by
+  // listingid and returned in the old /market/mylistings shape: price and fee as numbers, the item's
+  // market_hash_name on asset, the description beside it; buy orders flat with price as a string.
   async getMyListings(
     options: { currency?: number | null } & MarketCallOptions = {},
   ): Promise<MyListings> {
     const currency = this.readCurrency(options.currency, "mylistings");
-    await this.session.getAccessToken();
     const result: MyListings = {
       listings: [],
       listings_to_confirm: [],
       listings_on_hold: [],
       buy_orders: [],
       num_active_listings: 0,
-      complete: false,
+      complete: true,
     };
     const seen = new Set<string>();
-    let firstTotal: number | undefined;
-    let totalMoved = false;
-    let buyOrdersMissing = false;
-    let start = 0;
-    for (;;) {
-      const res = await this.http.get<RawMyListingsResponse>(
-        `${URLS.community}/market/mylistings/`,
-        {
-          ...requestControl(options),
-          responseType: "json",
-          searchParams: {
-            norender: 1,
-            currency: currency ?? undefined,
-            start,
-            count: LISTINGS_PAGE_SIZE,
-          },
-        },
+    const sections = [
+      ["active", result.listings],
+      ["pendingconfirmation", result.listings_to_confirm],
+      ["onhold", result.listings_on_hold],
+    ] as const;
+    for (const [category, into] of sections) {
+      const read = await this.readActionPages<
+        RawMarketActionListingsPage,
+        RawMarketActionListingRow
+      >(
+        "QueryMyListings",
+        (start, count) => [start, count, { bGetAllData: true, category }],
+        (page) => page.rgListings,
+        (page) => page.cTotalListings,
+        options,
       );
-      if (res.statusCode !== 200) throw httpError(res);
-      const body = res.body;
-      if (!body?.success) {
-        throw new SteamError("Steam returned success=false for /market/mylistings", { body });
-      }
-
-      if (body.num_active_listings !== undefined) {
-        result.num_active_listings = body.num_active_listings;
-        if (firstTotal === undefined) firstTotal = body.num_active_listings;
-        else if (body.num_active_listings !== firstTotal) totalMoved = true;
-      }
-      if (start === 0) {
-        if (Array.isArray(body.buy_orders)) result.buy_orders = body.buy_orders;
-        else buyOrdersMissing = true;
-        if (Array.isArray(body.listings_to_confirm)) {
-          result.listings_to_confirm = body.listings_to_confirm;
-        }
-        if (Array.isArray(body.listings_on_hold)) result.listings_on_hold = body.listings_on_hold;
-      }
-      const page = body.listings ?? body.results?.listings ?? [];
-      for (const listing of page) {
+      let rows = 0;
+      for (const row of read.rows) {
+        const listing = flatListing(row);
+        rows++;
         if (seen.has(listing.listingid)) continue;
         seen.add(listing.listingid);
-        result.listings.push(listing);
+        into.push(listing);
       }
-      start += page.length;
-      // Stop at the reported total, or on an empty page (an over-reported total).
-      if (start >= result.num_active_listings || page.length === 0) break;
+      if (category === "active") result.num_active_listings = read.total ?? rows;
+      if (!read.complete || (read.total !== undefined && read.total !== rows))
+        result.complete = false;
     }
-    result.complete =
-      !totalMoved && !buyOrdersMissing && result.listings.length === result.num_active_listings;
+    const orders = await this.readActionPages<
+      RawMarketActionBuyOrdersPage,
+      RawMarketActionBuyOrderRow
+    >(
+      "QueryMyBuyOrders",
+      (start, count) => [start, count, true],
+      (page) => page.rgBuyOrders,
+      (page) => page.cTotalBuyOrders,
+      options,
+    );
+    result.buy_orders = orders.rows.map(flatBuyOrder);
+    if (
+      !orders.complete ||
+      (orders.total !== undefined && orders.total !== result.buy_orders.length)
+    ) {
+      result.complete = false;
+    }
     if (currency !== null) {
       for (const order of result.buy_orders) {
         const actual = Number(order.wallet_currency);
@@ -286,56 +281,37 @@ export class MarketNamespace {
     return result;
   }
 
-  // Sales, purchases and listing events from the rendered history (`count` rows from `start`). A row
-  // priced in anything but `currency` (default walletCurrency; null skips the check; checked for USD
-  // and EUR, the formats priceTextCurrency pins) is moved to `malformed` as other_currency: it is never
-  // returned as money, and the rest of the page still is. An account that changed currency keeps its
-  // old rows in the old one, and refusing the whole page left such an account unreadable for good.
+  // Sales and purchases, `count` rows from `start` (newest first; default the first 50). Steam pages
+  // this history only as 50 rows at 0, then 25 at a time, so a window is read as the pages that
+  // cover it. A row priced in anything but `currency` (default walletCurrency; null skips the check)
+  // is moved to `malformed` as other_currency, never returned as money; the rest still is.
+  // totalCount is known only once the read reaches the end of the history.
   async getMyHistory(
     options: { count?: number; start?: number; currency?: number | null } & MarketCallOptions = {},
   ): Promise<MarketHistory> {
     const currency = this.readCurrency(options.currency, "myhistory");
-    await this.session.getAccessToken();
-    const res = await this.http.get<RawMarketHistoryResponse>(
-      `${URLS.community}/market/myhistory`,
-      {
-        ...requestControl(options),
-        responseType: "json",
-        searchParams: { count: options.count ?? 500, start: options.start },
-      },
-    );
-    if (res.statusCode !== 200) throw httpError(res);
-    if (!res.body?.success) {
-      throw new SteamError("Steam returned success=false for /market/myhistory", {
-        body: res.body,
-      });
-    }
-    const history = parseMarketHistory(res.body);
-    if (currency !== null && PINNED_PRICE_FORMATS.has(currency)) {
-      const other = new Set(
-        history.events
-          .filter((e) => e.displayPrice && priceTextCurrency(e.displayPrice) !== currency)
-          .map((e) => e.historyId),
+    const start = options.start ?? 0;
+    const count = options.count ?? ACTION_FIRST_PAGE;
+    if (!Number.isSafeInteger(start) || start < 0 || !Number.isSafeInteger(count) || count < 1) {
+      throw new RangeError(
+        `history window must be whole numbers, got start=${start} count=${count}`,
       );
-      if (other.size > 0) {
-        for (const e of history.events) {
-          if (!other.has(e.historyId)) continue;
-          history.malformed.push({
-            historyId: e.historyId,
-            displayPrice: e.displayPrice,
-            gainOrLoss: e.type === "sale" ? "-" : e.type === "purchase" ? "+" : "",
-            reason: "other_currency",
-          });
-        }
-        const keep = <T extends { historyId: string }>(rows: T[]) =>
-          rows.filter((r) => !other.has(r.historyId));
-        history.events = keep(history.events);
-        history.sales = keep(history.sales);
-        history.purchases = keep(history.purchases);
-        history.listingEvents = keep(history.listingEvents);
-      }
     }
-    return history;
+    const read = await this.readActionPages<
+      RawMarketActionHistoryPage,
+      RawMarketActionHistoryEvent
+    >(
+      "QueryMyHistory",
+      (s, c) => [s, c],
+      (page) => page.rgEvents,
+      () => undefined,
+      options,
+      { start, count },
+    );
+    return {
+      ...parseMarketActionHistory(read.rows, currency),
+      totalCount: read.ended ? start + read.rows.length : undefined,
+    };
   }
 
   // Live order book by appid + market_hash_name (no item_nameid needed). The endpoint answers in the
@@ -708,6 +684,96 @@ export class MarketNamespace {
     return { res, body, buyOrderId, confirmationId };
   }
 
+  // One /market/actions query. A redirect means the session is not signed in on the market (Steam's
+  // own client treats an opaque redirect so); a non-200 answer carries Steam's eResult when it gave one.
+  private async marketAction<T>(
+    name: string,
+    args: readonly unknown[],
+    options: MarketCallOptions,
+  ): Promise<T> {
+    await this.session.getAccessToken();
+    const res = await this.http.get<RawMarketActionResponse<T>>(
+      `${URLS.community}/market/actions`,
+      {
+        ...requestControl(options),
+        responseType: "json",
+        referer: MARKET_REFERER,
+        headers: { "x-valve-request-type": "queryAction" },
+        searchParams: { q: name, qp: JSON.stringify(args) },
+      },
+    );
+    if (res.statusCode >= 300 && res.statusCode <= 399) {
+      const err = httpError(res);
+      throw err instanceof MarketIneligibleError
+        ? err
+        : new SteamSessionExpiredError(`market ${name} redirected: not signed in`);
+    }
+    const data = res.body?.data;
+    if (res.statusCode !== 200) {
+      const eresult = (data as { eResult?: unknown } | undefined)?.eResult;
+      if (res.statusCode !== 429 && typeof eresult === "number") {
+        throw new SteamError(`market ${name} failed (HTTP ${res.statusCode}, eResult ${eresult})`, {
+          eresult,
+          body: res.body,
+        });
+      }
+      throw httpError(res);
+    }
+    if (data === undefined || data === null || typeof data !== "object") {
+      throw new SteamError(`market ${name} answered without data`, { body: res.body });
+    }
+    return data;
+  }
+
+  // A paged market query over its fixed windows (50 at 0, then 25 at 50 + 25k), from `window.start`
+  // for `window.count` rows (default: to the end). ended = Steam said there is nothing more; complete
+  // = every page was read and the stated total (when Steam gives one) never moved.
+  private async readActionPages<P extends { eResult?: number; bMore?: boolean }, R>(
+    name: string,
+    args: (start: number, count: number) => unknown[],
+    rowsOf: (page: P) => R[] | undefined,
+    totalOf: (page: P) => number | undefined,
+    options: MarketCallOptions,
+    window: { start: number; count: number } = { start: 0, count: Number.POSITIVE_INFINITY },
+  ): Promise<{ rows: R[]; total: number | undefined; ended: boolean; complete: boolean }> {
+    const end = window.start + window.count;
+    const rows: R[] = [];
+    let total: number | undefined;
+    let totalMoved = false;
+    let ended = false;
+    let index =
+      window.start < ACTION_FIRST_PAGE
+        ? 0
+        : 1 + Math.floor((window.start - ACTION_FIRST_PAGE) / ACTION_PAGE);
+    for (let pages = 0; pages < ACTION_MAX_PAGES; pages++, index++) {
+      const start = index === 0 ? 0 : ACTION_FIRST_PAGE + (index - 1) * ACTION_PAGE;
+      if (start >= end) break;
+      const count = index === 0 ? ACTION_FIRST_PAGE : ACTION_PAGE;
+      const page = await this.marketAction<P>(name, args(start, count), options);
+      const got = rowsOf(page);
+      if (page.eResult !== EResult.OK || !Array.isArray(got)) {
+        throw new SteamError(`market ${name} failed (eResult ${page.eResult})`, {
+          ...(typeof page.eResult === "number" ? { eresult: page.eResult } : {}),
+          body: page,
+        });
+      }
+      const pageTotal = totalOf(page);
+      if (typeof pageTotal === "number") {
+        if (total !== undefined && pageTotal !== total) totalMoved = true;
+        total = pageTotal;
+      }
+      got.forEach((row, i) => {
+        if (start + i >= window.start && start + i < end) rows.push(row);
+      });
+      if (page.bMore !== true || got.length === 0) {
+        ended = true;
+        break;
+      }
+    }
+    const reachedEnd = ended || end !== Number.POSITIVE_INFINITY;
+    return { rows, total, ended, complete: reachedEnd && !totalMoved };
+  }
+
   // The currency a read must be in: explicit (null = unchecked), else the known wallet currency.
   private readCurrency(explicit: number | null | undefined, context: string): number | null {
     if (explicit === null) return null;
@@ -817,7 +883,7 @@ function level(best: unknown, levels: number[]): number | null {
   return value;
 }
 
-// Currencies whose rendered price formats are pinned (priceTextCurrency / pricehistory markers).
+// Currencies whose pricehistory markers are pinned (priceHistoryCurrency).
 const PINNED_PRICE_FORMATS = new Set([1, 3]);
 
 // pricehistory's markers: USD "$" + "" → 1, EUR "" + "€" → 3; undefined for anything else.
@@ -827,6 +893,36 @@ function priceHistoryCurrency(prefix: unknown, suffix: unknown): number | undefi
   if (p === "$" && s === "") return 1;
   if (p === "" && s === "€") return 3;
   return undefined;
+}
+
+// A QueryMyListings row in the old /market/mylistings shape. Money that is not whole cents fails the
+// read rather than be priced as something else.
+function flatListing(row: RawMarketActionListingRow): RawMarketListing {
+  const { listing, description } = row;
+  const price = wholeCents(listing.price);
+  const fee = wholeCents(listing.fee);
+  if (typeof listing.listingid !== "string" || price === null || fee === null) {
+    throw new SteamError("Malformed market listing", { body: row });
+  }
+  const name = description?.market_hash_name;
+  return {
+    ...listing,
+    price,
+    fee,
+    ...(listing.asset
+      ? { asset: { ...listing.asset, ...(name !== undefined ? { market_hash_name: name } : {}) } }
+      : {}),
+    ...(description ? { description } : {}),
+  } as RawMarketListing;
+}
+
+function flatBuyOrder(row: RawMarketActionBuyOrderRow): RawMarketBuyOrder {
+  const { order, description } = row;
+  const price = wholeCents(order.price);
+  if (typeof order.buy_orderid !== "string" || price === null) {
+    throw new SteamError("Malformed market buy order", { body: row });
+  }
+  return { ...order, price: String(price), ...(description ? { description } : {}) };
 }
 
 function assertListingCurrency(listing: RawMarketListing, currency: number): void {

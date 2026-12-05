@@ -733,7 +733,7 @@ price a write. Every currency-dependent call checks it:
 - `getMyListings`, `getMyHistory`, `getOrderbook`, `getPriceHistory` throw
   `WalletCurrencyUnknownError` when no currency is known, and `CurrencyMismatchError` when a response
   is in another currency (order book `eCurrency`, buy orders' `wallet_currency`, listings'
-  `currencyid`, the price-history `price_prefix` / `price_suffix`). The rendered history is the
+  `currencyid`, the price-history `price_prefix` / `price_suffix`). The history is the
   exception: a row priced in another currency (an account that changed currency keeps its old rows)
   is moved to `malformed` with reason `other_currency`, never returned as money, and the rest of the
   page is returned. Passing `null` as the currency option skips the check for that call. History and
@@ -750,25 +750,28 @@ currency id — `1` USD, `3` EUR, …), `user_country_code`, `time_most_recent_t
 
 ### getMarketWalletInfo(\[options])
 
-Returns `g_rgWalletInfo` from the market page as `Promise<RawMarketWalletInfo>`: the fee parameters
-(`wallet_fee`, `wallet_fee_percent`, `wallet_fee_minimum`, `wallet_fee_base`,
-`wallet_publisher_fee_percent_default`) and caps (`wallet_max_balance`, `wallet_trade_max_balance`)
-in the wallet currency. Throws `SteamSessionExpiredError` unless the page was rendered for this
-account (a logged-out page carries a default USD wallet). It never teaches the currency; a known
-one must match. `feeInfoFromWalletInfo(info)` turns it into a validated `MarketFeeInfo`.
+Returns the market's `QueryUserBillingInfo` `wallet_info` (the old market page's `g_rgWalletInfo`) as
+`Promise<RawMarketWalletInfo>`: the fee parameters (`wallet_fee`, `wallet_fee_percent`,
+`wallet_fee_minimum`, `wallet_fee_base`, `wallet_publisher_fee_percent_default`) and caps
+(`wallet_max_balance`, `wallet_trade_max_balance`) in the wallet currency. Throws
+`SteamSessionExpiredError` when the market redirects (not signed in). It never teaches the currency;
+a known one must match. `feeInfoFromWalletInfo(info)` turns it into a validated `MarketFeeInfo`.
 
 ### getMyListings(\[options])
 
 - `options`
-  - `currency` — Optional. Wallet currency id, sent as `currency` (default `walletCurrency`; `null`
-    sends none and skips the checks).
+  - `currency` — Optional. Wallet currency the rows must be in (default `walletCurrency`; `null`
+    skips the checks).
 
-Loads every page of your listings. Returns `Promise<MyListings>`:
-`{ listings, listings_to_confirm, listings_on_hold, buy_orders, num_active_listings, complete }` with
-Steam's raw entries, listings deduplicated by `listingid`. Every listing must carry its `currencyid`
-and every buy order its `wallet_currency`. `complete` is `false` when the pages did not add up to
-`num_active_listings`, the total moved between pages, or the first page had no `buy_orders` array —
-never read "absent from an incomplete result" as sold, cancelled or filled. A
+Loads every page of your listings (active, awaiting confirmation, on hold) and buy orders through the
+market's `QueryMyListings` / `QueryMyBuyOrders` actions. Returns `Promise<MyListings>`:
+`{ listings, listings_to_confirm, listings_on_hold, buy_orders, num_active_listings, complete }` in
+the old `/market/mylistings` shape: a listing's `price` / `fee` as numbers with the item's
+`market_hash_name` on `asset` and its `description` beside it, a buy order flat with `price` as a
+string. Listings are deduplicated by `listingid`. Every listing must carry its `currencyid` and every
+buy order its `wallet_currency`. `complete` is `false` when a section's rows did not add up to the
+total Steam stated or the total moved between pages — never read "absent from an incomplete result"
+as sold, cancelled or filled. A
 listing's `price` is what you receive and `fee` Steam's cut (the buyer pays `price + fee`).
 `listings_to_confirm` are listings still awaiting mobile confirmation; their item can't be relisted
 until the listing is confirmed or removed with [`cancelListing`](#cancellistinglistingid-options).
@@ -776,22 +779,26 @@ until the listing is confirmed or removed with [`cancelListing`](#cancellistingl
 ### getMyHistory(\[options])
 
 - `options`
-  - `count` — Optional. Rows per page (default `500`).
-  - `start` — Optional. Row offset, for paging back.
+  - `count` — Optional. Rows to read (default `50`).
+  - `start` — Optional. Row offset, for paging back. Steam pages this history only as 50 rows at 0
+    and 25 at a time after; any window is read as the pages that cover it.
   - `currency` — Optional. Currency a priced row must be in to be returned as money (default
     `walletCurrency`; `null` skips). Rows in any other currency go to `malformed` as `other_currency`.
 
-Parses the rendered market history into `Promise<MarketHistory>`:
+Reads the market's `QueryMyHistory` action into `Promise<MarketHistory>`:
 `{ events, sales, purchases, listingEvents, malformed, totalCount }` — `events` is every row in page
-order (newest first), the others split it by `type`. Every event has `historyId`
-(`history_row_<listingid>_<eventid>`), `listingid`, `eventid`, `type`, `itemName`, `gameName`, `actedOn` /
-`listedOn` (display dates, no year), `displayPrice` and `priceInCents` (also as `receivedAmount` on
-sales and `paidAmount` on purchases). Sales and purchases also carry the asset: `appID`,
+order (newest first), the others split it by `type`. Steam gives no event id here, so every event's
+`historyId` is `history_row_<listingid>_<time_event>` and `eventid` the event time in ms. Every event
+has `listingid`, `type`, `itemName`, `actedOn` / `listedOn` (ISO times), `timeEvent` / `timeListing`
+(ms) and `priceInCents` (also as `receivedAmount` on sales and `paidAmount` on purchases: a purchase
+costs Steam's paid amount + fee + tax). `gameName` and `displayPrice` are empty (Steam no longer
+renders them). `totalCount` is set only once the read reaches the end of the history. Sales and purchases also carry the asset: `appID`,
 `contextID`, `assetID`, `classID`, `instanceID`, `marketName`, `unOwnedContextID`, `unOwnedID`.
-A sale or purchase whose price is missing or parses to 0 cents is kept out of every list and returned
-in `malformed` (`historyId`, `displayPrice`, `gainOrLoss`, `reason`: `"zero_price"` |
+A sale or purchase whose price is missing or 0 cents is kept out of every list and returned
+in `malformed` (its `displayPrice` is Steam's money object as JSON) (`historyId`, `displayPrice`, `gainOrLoss`, `reason`: `"zero_price"` |
 `"missing_price"` | `"other_currency"`) — record it, never book it.
-`parseMarketHistory(body)` and `priceTextCurrency(text)` are exported for raw responses.
+`parseMarketActionHistory(events, currency)` is exported for raw `rgEvents`; `parseMarketHistory(body)`
+and `priceTextCurrency(text)` still parse the old rendered page.
 
 ### getOrderbook(appid, marketHashName\[, options])
 

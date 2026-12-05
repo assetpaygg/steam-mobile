@@ -1291,6 +1291,315 @@ async function inventoryFailureError(http, steamId, token, bodyMessage) {
 	return parseStrError(await fetchTradePageErrorMessage(http, steamId, token).catch(() => void 0) ?? bodyMessage ?? "Failed to load inventory");
 }
 //#endregion
+//#region src/market/prices.ts
+function getPriceValueAsInt(strAmount) {
+	if (!strAmount) return 0;
+	let amount = String(strAmount);
+	amount = amount.replace(/,/g, ".");
+	amount = amount.replace(".--", ".00");
+	amount = amount.replace(/[^\d.]/g, "");
+	if (amount.indexOf(".") !== -1) {
+		const segments = amount.split(".");
+		const last = segments[segments.length - 1] ?? "";
+		if (!Number.isNaN(Number(last)) && last.length === 3 && segments[segments.length - 2] !== "0") amount = segments.join("");
+		else amount = `${segments.slice(0, -1).join("")}.${last}`;
+	}
+	const cents = Number.parseFloat(amount) * 100;
+	return Math.max(Math.floor(Number.isNaN(cents) ? 0 : cents + 1e-6), 0);
+}
+//#endregion
+//#region src/market/history.ts
+function parseMarketHistory(body) {
+	const history = {
+		events: [],
+		sales: [],
+		purchases: [],
+		listingEvents: [],
+		malformed: [],
+		totalCount: body.total_count
+	};
+	if (!body.results_html) return history;
+	const hovers = body.hovers ?? "";
+	const assets = body.assets ?? {};
+	const html = body.results_html.replace(/<!--[\s\S]*?-->/g, "");
+	for (const row of findByClass(html, "market_listing_row", "market_recent_listing_row")) {
+		const dates = findByClass(row.inner, "market_listing_listed_date");
+		const itemName = textOf(row.inner, "market_listing_item_name");
+		const gameName = textOf(row.inner, "market_listing_game_name");
+		const actedOn = dates[0] ? elementText(dates[0]).trim() : "";
+		const listedOn = dates[1] ? elementText(dates[1]).trim() : "";
+		const displayPrice = textOf(row.inner, "market_listing_price").trim();
+		const rowId = attrValue(row.attrs, "id") ?? "";
+		const priceInCents = getPriceValueAsInt(displayPrice);
+		const gainOrLoss = textOf(row.inner, "market_listing_gainorloss").trim();
+		const type = gainOrLoss === "-" ? "sale" : gainOrLoss === "+" ? "purchase" : "listing_event";
+		const idMatch = rowId.match(/^history_row_(\d+)_(\d+)$/);
+		if (!idMatch) continue;
+		if (priceInCents === 0 && (displayPrice || type !== "listing_event")) {
+			history.malformed.push({
+				historyId: rowId,
+				displayPrice,
+				gainOrLoss,
+				reason: displayPrice ? "zero_price" : "missing_price"
+			});
+			continue;
+		}
+		const event = {
+			historyId: rowId,
+			listingid: idMatch[1],
+			eventid: idMatch[2],
+			itemName,
+			gameName,
+			listedOn,
+			actedOn,
+			displayPrice,
+			priceInCents,
+			type,
+			marketName: null,
+			appID: null,
+			contextID: null,
+			assetID: null,
+			classID: null,
+			instanceID: null,
+			unOwnedContextID: null,
+			unOwnedID: null,
+			timeEvent: null,
+			timeListing: null
+		};
+		if (type !== "listing_event") attachAsset(event, rowId, hovers, assets);
+		if (type === "sale") {
+			const sale = {
+				...event,
+				type,
+				receivedAmount: priceInCents
+			};
+			history.sales.push(sale);
+			history.events.push(sale);
+		} else if (type === "purchase") {
+			const purchase = {
+				...event,
+				type,
+				paidAmount: priceInCents
+			};
+			history.purchases.push(purchase);
+			history.events.push(purchase);
+		} else {
+			const listingEvent = {
+				...event,
+				type
+			};
+			history.listingEvents.push(listingEvent);
+			history.events.push(listingEvent);
+		}
+	}
+	return history;
+}
+const SALE_EVENT = 3;
+const PURCHASE_EVENT = 4;
+const CURRENCYID_BASE = 2e3;
+function parseMarketActionHistory(rows, currency) {
+	const history = {
+		events: [],
+		sales: [],
+		purchases: [],
+		listingEvents: [],
+		malformed: []
+	};
+	for (const raw of rows) {
+		const listingid = raw.listing?.listingid;
+		const time = raw.time_event;
+		if (typeof listingid !== "string" || !/^\d+$/.test(listingid)) continue;
+		if (typeof time !== "number" || !Number.isSafeInteger(time) || time <= 0) continue;
+		const historyId = `history_row_${listingid}_${time}`;
+		const type = raw.event_type === PURCHASE_EVENT ? "purchase" : raw.event_type === SALE_EVENT ? "sale" : "listing_event";
+		let priceInCents = 0;
+		if (type !== "listing_event") {
+			const money = eventMoney(raw, type);
+			const reason = money.cents === null ? "missing_price" : money.cents === 0 ? "zero_price" : currency !== null && money.currency !== currency ? "other_currency" : null;
+			if (reason) {
+				history.malformed.push({
+					historyId,
+					displayPrice: JSON.stringify(raw.purchase ?? null),
+					gainOrLoss: type === "sale" ? "-" : "+",
+					reason
+				});
+				continue;
+			}
+			priceInCents = money.cents;
+		}
+		const asset = raw.listing?.asset;
+		const timeListing = typeof raw.time_listing === "number" && Number.isSafeInteger(raw.time_listing) ? raw.time_listing : null;
+		const event = {
+			historyId,
+			listingid,
+			eventid: String(time),
+			itemName: raw.description?.name ?? raw.description?.market_name ?? "",
+			gameName: "",
+			listedOn: timeListing === null ? "" : new Date(timeListing).toISOString(),
+			actedOn: new Date(time).toISOString(),
+			displayPrice: "",
+			priceInCents,
+			type,
+			marketName: raw.description?.market_hash_name ?? null,
+			appID: typeof asset?.appid === "number" ? asset.appid : null,
+			contextID: asset?.contextid ?? null,
+			assetID: asset?.id ?? null,
+			classID: asset?.classid ?? null,
+			instanceID: asset?.instanceid ?? null,
+			unOwnedContextID: asset?.unowned_contextid ?? null,
+			unOwnedID: asset?.unowned_id ?? null,
+			timeEvent: time,
+			timeListing
+		};
+		if (type === "sale") {
+			const sale = {
+				...event,
+				type,
+				receivedAmount: priceInCents
+			};
+			history.sales.push(sale);
+			history.events.push(sale);
+		} else if (type === "purchase") {
+			const purchase = {
+				...event,
+				type,
+				paidAmount: priceInCents
+			};
+			history.purchases.push(purchase);
+			history.events.push(purchase);
+		} else {
+			const listingEvent = {
+				...event,
+				type
+			};
+			history.listingEvents.push(listingEvent);
+			history.events.push(listingEvent);
+		}
+	}
+	return history;
+}
+function eventMoney(raw, type) {
+	const p = raw.purchase;
+	if (type === "sale") return {
+		cents: wholeCents$1(p?.received_amount),
+		currency: walletCurrencyOf(p?.received_currencyid)
+	};
+	const parts = [
+		p?.paid_amount,
+		p?.paid_fee,
+		p?.added_tax ?? "0"
+	].map(wholeCents$1);
+	return {
+		cents: parts.some((v) => v === null) ? null : parts.reduce((sum, v) => sum + v, 0),
+		currency: walletCurrencyOf(p?.currencyid)
+	};
+}
+function wholeCents$1(v) {
+	if (typeof v === "number") return Number.isSafeInteger(v) && v >= 0 ? v : null;
+	if (typeof v === "string" && /^\d+$/.test(v)) {
+		const n = Number(v);
+		return Number.isSafeInteger(n) ? n : null;
+	}
+	return null;
+}
+function walletCurrencyOf(id) {
+	const n = wholeCents$1(id);
+	return n !== null && n > CURRENCYID_BASE ? n - CURRENCYID_BASE : void 0;
+}
+function attachAsset(event, rowId, hovers, assets) {
+	try {
+		const args = hovers.split(`${rowId}_name`)[1].split(")")[0].split(",");
+		event.appID = Number.parseInt(args[1], 10);
+		event.contextID = args[2].split("'")[1] ?? null;
+		event.assetID = args[3].split("'")[1] ?? null;
+		if (event.contextID === null || event.assetID === null) return;
+		const asset = assets[String(event.appID)]?.[event.contextID]?.[event.assetID];
+		if (asset) {
+			event.classID = asset.classid ?? null;
+			event.instanceID = asset.instanceid ?? null;
+			event.unOwnedContextID = asset.unowned_contextid ?? null;
+			event.unOwnedID = asset.unowned_id ?? null;
+			event.marketName = asset.market_hash_name ?? null;
+		}
+	} catch {}
+}
+const TAG = /<([a-zA-Z][\w:-]*)((?:"[^"]*"|'[^']*'|[^'">])*)>/g;
+const VOID_TAGS = /* @__PURE__ */ new Set([
+	"area",
+	"base",
+	"br",
+	"col",
+	"embed",
+	"hr",
+	"img",
+	"input",
+	"link",
+	"meta",
+	"source",
+	"track",
+	"wbr"
+]);
+function findByClass(html, ...classes) {
+	const found = [];
+	for (const m of html.matchAll(TAG)) {
+		const attrs = m[2] ?? "";
+		const tokens = (attrValue(attrs, "class") ?? "").split(/\s+/);
+		if (!classes.every((c) => tokens.includes(c))) continue;
+		const tag = m[1].toLowerCase();
+		const start = m.index + m[0].length;
+		const empty = VOID_TAGS.has(tag) || attrs.trimEnd().endsWith("/");
+		found.push({
+			attrs,
+			inner: empty ? "" : html.slice(start, closeIndex(html, tag, start))
+		});
+	}
+	return found;
+}
+function closeIndex(html, tag, from) {
+	const re = new RegExp(`<(/?)${tag}\\b((?:"[^"]*"|'[^']*'|[^'">])*)>`, "gi");
+	re.lastIndex = from;
+	let depth = 1;
+	for (let m = re.exec(html); m; m = re.exec(html)) if (m[1]) {
+		if (--depth === 0) return m.index;
+	} else if (!(m[2] ?? "").trimEnd().endsWith("/")) depth++;
+	return html.length;
+}
+const ATTR = /([^\s"'>/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+function attrValue(attrs, name) {
+	for (const m of attrs.matchAll(ATTR)) if (m[1].toLowerCase() === name) return decodeEntities$1(m[2] ?? m[3] ?? m[4] ?? "");
+}
+function textOf(html, className) {
+	return findByClass(html, className).map(elementText).join("");
+}
+function elementText(el) {
+	return decodeEntities$1(el.inner.replace(/<(?:"[^"]*"|'[^']*'|[^'">])*>/g, ""));
+}
+const NAMED_ENTITIES = {
+	amp: "&",
+	lt: "<",
+	gt: ">",
+	quot: "\"",
+	apos: "'",
+	nbsp: "\xA0"
+};
+function decodeEntities$1(s) {
+	return s.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (whole, ref) => {
+		if (ref[0] === "#") {
+			const code = ref[1] === "x" || ref[1] === "X" ? Number.parseInt(ref.slice(2), 16) : Number.parseInt(ref.slice(1), 10);
+			return code <= 1114111 ? String.fromCodePoint(code) : whole;
+		}
+		return NAMED_ENTITIES[ref.toLowerCase()] ?? whole;
+	});
+}
+function priceTextCurrency(text) {
+	const t = text.trim();
+	if (t.includes("€")) return t.includes("$") ? void 0 : 3;
+	const dollar = t.indexOf("$");
+	if (dollar === -1 || t.indexOf("$", dollar + 1) !== -1) return void 0;
+	if (/[A-Za-z]$/.test(t.slice(0, dollar)) || /^[A-Za-z]/.test(t.slice(dollar + 1))) return;
+	return 1;
+}
+//#endregion
 //#region src/models/EconItem.ts
 function toBool(value) {
 	return typeof value === "boolean" ? value : Number(value ?? 0) !== 0;
@@ -1381,7 +1690,7 @@ function queryParams(url) {
 	for (const [k, v] of new URL(url).searchParams) out[k] = v;
 	return out;
 }
-function decodeEntities$1(s) {
+function decodeEntities(s) {
 	return s.replace(/&quot;/g, "\"").replace(/&#0?39;/g, "'").replace(/&apos;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
 }
 function parseOpenidForm(html) {
@@ -1392,14 +1701,14 @@ function parseOpenidForm(html) {
 	for (const tag of (form[2] ?? "").match(/<input\b[^>]*>/gi) ?? []) {
 		const name = tag.match(/\bname=["']([^"']*)["']/i)?.[1];
 		if (!name) continue;
-		const value = decodeEntities$1(tag.match(/\bvalue=["']([^"']*)["']/i)?.[1] ?? "");
+		const value = decodeEntities(tag.match(/\bvalue=["']([^"']*)["']/i)?.[1] ?? "");
 		fields.push({
 			name,
 			value
 		});
 	}
 	return {
-		action: new URL(decodeEntities$1(action), STEAM_OPENID_URL).toString(),
+		action: new URL(decodeEntities(action), STEAM_OPENID_URL).toString(),
 		fields
 	};
 }
@@ -1570,6 +1879,16 @@ var CommunityNamespace = class {
 		});
 		if (!body.response) throw new SteamError("Malformed two-factor status response", { body });
 		return body.response;
+	}
+	async getEmail() {
+		await this.session.getAccessToken();
+		const res = await this.http.get(`${URLS.store}/account/`, { responseType: "text" });
+		if (res.statusCode !== 200) throw httpError(res);
+		const html = res.body;
+		checkCommunityError(html);
+		const match = html.match(/<span class="account_data_field">\s*([^<\s]+@[^<\s]+)\s*<\/span>/);
+		if (!match?.[1]) throw new SteamError("Failed to parse the email address from the account page");
+		return decodeEntities$1(match[1]);
 	}
 	async ensureApiKey(domain = "assetpay.gg") {
 		await this.session.getAccessToken();
@@ -2095,203 +2414,10 @@ function amountToSend(receivedAmount, info) {
 	};
 }
 //#endregion
-//#region src/market/prices.ts
-function getPriceValueAsInt(strAmount) {
-	if (!strAmount) return 0;
-	let amount = String(strAmount);
-	amount = amount.replace(/,/g, ".");
-	amount = amount.replace(".--", ".00");
-	amount = amount.replace(/[^\d.]/g, "");
-	if (amount.indexOf(".") !== -1) {
-		const segments = amount.split(".");
-		const last = segments[segments.length - 1] ?? "";
-		if (!Number.isNaN(Number(last)) && last.length === 3 && segments[segments.length - 2] !== "0") amount = segments.join("");
-		else amount = `${segments.slice(0, -1).join("")}.${last}`;
-	}
-	const cents = Number.parseFloat(amount) * 100;
-	return Math.max(Math.floor(Number.isNaN(cents) ? 0 : cents + 1e-6), 0);
-}
-//#endregion
-//#region src/market/history.ts
-function parseMarketHistory(body) {
-	const history = {
-		events: [],
-		sales: [],
-		purchases: [],
-		listingEvents: [],
-		malformed: [],
-		totalCount: body.total_count
-	};
-	if (!body.results_html) return history;
-	const hovers = body.hovers ?? "";
-	const assets = body.assets ?? {};
-	const html = body.results_html.replace(/<!--[\s\S]*?-->/g, "");
-	for (const row of findByClass(html, "market_listing_row", "market_recent_listing_row")) {
-		const dates = findByClass(row.inner, "market_listing_listed_date");
-		const itemName = textOf(row.inner, "market_listing_item_name");
-		const gameName = textOf(row.inner, "market_listing_game_name");
-		const actedOn = dates[0] ? elementText(dates[0]).trim() : "";
-		const listedOn = dates[1] ? elementText(dates[1]).trim() : "";
-		const displayPrice = textOf(row.inner, "market_listing_price").trim();
-		const rowId = attrValue(row.attrs, "id") ?? "";
-		const priceInCents = getPriceValueAsInt(displayPrice);
-		const gainOrLoss = textOf(row.inner, "market_listing_gainorloss").trim();
-		const type = gainOrLoss === "-" ? "sale" : gainOrLoss === "+" ? "purchase" : "listing_event";
-		const idMatch = rowId.match(/^history_row_(\d+)_(\d+)$/);
-		if (!idMatch) continue;
-		if (priceInCents === 0 && (displayPrice || type !== "listing_event")) {
-			history.malformed.push({
-				historyId: rowId,
-				displayPrice,
-				gainOrLoss,
-				reason: displayPrice ? "zero_price" : "missing_price"
-			});
-			continue;
-		}
-		const event = {
-			historyId: rowId,
-			listingid: idMatch[1],
-			eventid: idMatch[2],
-			itemName,
-			gameName,
-			listedOn,
-			actedOn,
-			displayPrice,
-			priceInCents,
-			type,
-			marketName: null,
-			appID: null,
-			contextID: null,
-			assetID: null,
-			classID: null,
-			instanceID: null,
-			unOwnedContextID: null,
-			unOwnedID: null
-		};
-		if (type !== "listing_event") attachAsset(event, rowId, hovers, assets);
-		if (type === "sale") {
-			const sale = {
-				...event,
-				type,
-				receivedAmount: priceInCents
-			};
-			history.sales.push(sale);
-			history.events.push(sale);
-		} else if (type === "purchase") {
-			const purchase = {
-				...event,
-				type,
-				paidAmount: priceInCents
-			};
-			history.purchases.push(purchase);
-			history.events.push(purchase);
-		} else {
-			const listingEvent = {
-				...event,
-				type
-			};
-			history.listingEvents.push(listingEvent);
-			history.events.push(listingEvent);
-		}
-	}
-	return history;
-}
-function attachAsset(event, rowId, hovers, assets) {
-	try {
-		const args = hovers.split(`${rowId}_name`)[1].split(")")[0].split(",");
-		event.appID = Number.parseInt(args[1], 10);
-		event.contextID = args[2].split("'")[1] ?? null;
-		event.assetID = args[3].split("'")[1] ?? null;
-		if (event.contextID === null || event.assetID === null) return;
-		const asset = assets[String(event.appID)]?.[event.contextID]?.[event.assetID];
-		if (asset) {
-			event.classID = asset.classid ?? null;
-			event.instanceID = asset.instanceid ?? null;
-			event.unOwnedContextID = asset.unowned_contextid ?? null;
-			event.unOwnedID = asset.unowned_id ?? null;
-			event.marketName = asset.market_hash_name ?? null;
-		}
-	} catch {}
-}
-const TAG = /<([a-zA-Z][\w:-]*)((?:"[^"]*"|'[^']*'|[^'">])*)>/g;
-const VOID_TAGS = /* @__PURE__ */ new Set([
-	"area",
-	"base",
-	"br",
-	"col",
-	"embed",
-	"hr",
-	"img",
-	"input",
-	"link",
-	"meta",
-	"source",
-	"track",
-	"wbr"
-]);
-function findByClass(html, ...classes) {
-	const found = [];
-	for (const m of html.matchAll(TAG)) {
-		const attrs = m[2] ?? "";
-		const tokens = (attrValue(attrs, "class") ?? "").split(/\s+/);
-		if (!classes.every((c) => tokens.includes(c))) continue;
-		const tag = m[1].toLowerCase();
-		const start = m.index + m[0].length;
-		const empty = VOID_TAGS.has(tag) || attrs.trimEnd().endsWith("/");
-		found.push({
-			attrs,
-			inner: empty ? "" : html.slice(start, closeIndex(html, tag, start))
-		});
-	}
-	return found;
-}
-function closeIndex(html, tag, from) {
-	const re = new RegExp(`<(/?)${tag}\\b((?:"[^"]*"|'[^']*'|[^'">])*)>`, "gi");
-	re.lastIndex = from;
-	let depth = 1;
-	for (let m = re.exec(html); m; m = re.exec(html)) if (m[1]) {
-		if (--depth === 0) return m.index;
-	} else if (!(m[2] ?? "").trimEnd().endsWith("/")) depth++;
-	return html.length;
-}
-const ATTR = /([^\s"'>/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
-function attrValue(attrs, name) {
-	for (const m of attrs.matchAll(ATTR)) if (m[1].toLowerCase() === name) return decodeEntities(m[2] ?? m[3] ?? m[4] ?? "");
-}
-function textOf(html, className) {
-	return findByClass(html, className).map(elementText).join("");
-}
-function elementText(el) {
-	return decodeEntities(el.inner.replace(/<(?:"[^"]*"|'[^']*'|[^'">])*>/g, ""));
-}
-const NAMED_ENTITIES = {
-	amp: "&",
-	lt: "<",
-	gt: ">",
-	quot: "\"",
-	apos: "'",
-	nbsp: "\xA0"
-};
-function decodeEntities(s) {
-	return s.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (whole, ref) => {
-		if (ref[0] === "#") {
-			const code = ref[1] === "x" || ref[1] === "X" ? Number.parseInt(ref.slice(2), 16) : Number.parseInt(ref.slice(1), 10);
-			return code <= 1114111 ? String.fromCodePoint(code) : whole;
-		}
-		return NAMED_ENTITIES[ref.toLowerCase()] ?? whole;
-	});
-}
-function priceTextCurrency(text) {
-	const t = text.trim();
-	if (t.includes("€")) return t.includes("$") ? void 0 : 3;
-	const dollar = t.indexOf("$");
-	if (dollar === -1 || t.indexOf("$", dollar + 1) !== -1) return void 0;
-	if (/[A-Za-z]$/.test(t.slice(0, dollar)) || /^[A-Za-z]/.test(t.slice(dollar + 1))) return;
-	return 1;
-}
-//#endregion
 //#region src/market/MarketNamespace.ts
-const LISTINGS_PAGE_SIZE = 100;
+const ACTION_FIRST_PAGE = 50;
+const ACTION_PAGE = 25;
+const ACTION_MAX_PAGES = 400;
 const MARKET_REFERER = `${URLS.community}/market/`;
 const LISTING_CURRENCY_BASE = 2e3;
 const BUY_ORDER_CONFIRMATION_LOOKUPS = [
@@ -2347,73 +2473,56 @@ var MarketNamespace = class {
 		return body.response;
 	}
 	async getMarketWalletInfo(options = {}) {
-		await this.session.getAccessToken();
-		const res = await this.http.get(`${URLS.community}/market/`, requestControl(options));
-		if (res.statusCode !== 200) throw httpError(res);
-		if (res.body.match(/g_steamID\s*=\s*"(\d+)"/)?.[1] !== this.session.steamID.getSteamID64()) throw new SteamSessionExpiredError("market page was not rendered for this account");
-		const match = res.body.match(/g_rgWalletInfo\s*=\s*(\{[^;]*?\});/);
-		if (!match?.[1]) throw new SteamError("g_rgWalletInfo not found on the market page");
-		let info;
-		try {
-			info = JSON.parse(match[1]);
-		} catch {
-			throw new SteamError("g_rgWalletInfo on the market page is not valid JSON");
-		}
+		const body = await this.marketAction("QueryUserBillingInfo", [], options);
+		const info = body.wallet_info;
+		if (body.success !== true || !info || typeof info !== "object") throw new SteamError("QueryUserBillingInfo carried no wallet info", { body });
 		const currency = Number(info.wallet_currency);
-		if (this.currency !== void 0 && currency !== this.currency) throw new CurrencyMismatchError(this.currency, currency, "g_rgWalletInfo");
+		if (this.currency !== void 0 && currency !== this.currency) throw new CurrencyMismatchError(this.currency, currency, "wallet_info");
 		return info;
 	}
 	async getMyListings(options = {}) {
 		const currency = this.readCurrency(options.currency, "mylistings");
-		await this.session.getAccessToken();
 		const result = {
 			listings: [],
 			listings_to_confirm: [],
 			listings_on_hold: [],
 			buy_orders: [],
 			num_active_listings: 0,
-			complete: false
+			complete: true
 		};
 		const seen = /* @__PURE__ */ new Set();
-		let firstTotal;
-		let totalMoved = false;
-		let buyOrdersMissing = false;
-		let start = 0;
-		for (;;) {
-			const res = await this.http.get(`${URLS.community}/market/mylistings/`, {
-				...requestControl(options),
-				responseType: "json",
-				searchParams: {
-					norender: 1,
-					currency: currency ?? void 0,
-					start,
-					count: LISTINGS_PAGE_SIZE
+		const sections = [
+			["active", result.listings],
+			["pendingconfirmation", result.listings_to_confirm],
+			["onhold", result.listings_on_hold]
+		];
+		for (const [category, into] of sections) {
+			const read = await this.readActionPages("QueryMyListings", (start, count) => [
+				start,
+				count,
+				{
+					bGetAllData: true,
+					category
 				}
-			});
-			if (res.statusCode !== 200) throw httpError(res);
-			const body = res.body;
-			if (!body?.success) throw new SteamError("Steam returned success=false for /market/mylistings", { body });
-			if (body.num_active_listings !== void 0) {
-				result.num_active_listings = body.num_active_listings;
-				if (firstTotal === void 0) firstTotal = body.num_active_listings;
-				else if (body.num_active_listings !== firstTotal) totalMoved = true;
-			}
-			if (start === 0) {
-				if (Array.isArray(body.buy_orders)) result.buy_orders = body.buy_orders;
-				else buyOrdersMissing = true;
-				if (Array.isArray(body.listings_to_confirm)) result.listings_to_confirm = body.listings_to_confirm;
-				if (Array.isArray(body.listings_on_hold)) result.listings_on_hold = body.listings_on_hold;
-			}
-			const page = body.listings ?? body.results?.listings ?? [];
-			for (const listing of page) {
+			], (page) => page.rgListings, (page) => page.cTotalListings, options);
+			let rows = 0;
+			for (const row of read.rows) {
+				const listing = flatListing(row);
+				rows++;
 				if (seen.has(listing.listingid)) continue;
 				seen.add(listing.listingid);
-				result.listings.push(listing);
+				into.push(listing);
 			}
-			start += page.length;
-			if (start >= result.num_active_listings || page.length === 0) break;
+			if (category === "active") result.num_active_listings = read.total ?? rows;
+			if (!read.complete || read.total !== void 0 && read.total !== rows) result.complete = false;
 		}
-		result.complete = !totalMoved && !buyOrdersMissing && result.listings.length === result.num_active_listings;
+		const orders = await this.readActionPages("QueryMyBuyOrders", (start, count) => [
+			start,
+			count,
+			true
+		], (page) => page.rgBuyOrders, (page) => page.cTotalBuyOrders, options);
+		result.buy_orders = orders.rows.map(flatBuyOrder);
+		if (!orders.complete || orders.total !== void 0 && orders.total !== result.buy_orders.length) result.complete = false;
 		if (currency !== null) {
 			for (const order of result.buy_orders) {
 				const actual = Number(order.wallet_currency);
@@ -2431,38 +2540,17 @@ var MarketNamespace = class {
 	}
 	async getMyHistory(options = {}) {
 		const currency = this.readCurrency(options.currency, "myhistory");
-		await this.session.getAccessToken();
-		const res = await this.http.get(`${URLS.community}/market/myhistory`, {
-			...requestControl(options),
-			responseType: "json",
-			searchParams: {
-				count: options.count ?? 500,
-				start: options.start
-			}
+		const start = options.start ?? 0;
+		const count = options.count ?? ACTION_FIRST_PAGE;
+		if (!Number.isSafeInteger(start) || start < 0 || !Number.isSafeInteger(count) || count < 1) throw new RangeError(`history window must be whole numbers, got start=${start} count=${count}`);
+		const read = await this.readActionPages("QueryMyHistory", (s, c) => [s, c], (page) => page.rgEvents, () => void 0, options, {
+			start,
+			count
 		});
-		if (res.statusCode !== 200) throw httpError(res);
-		if (!res.body?.success) throw new SteamError("Steam returned success=false for /market/myhistory", { body: res.body });
-		const history = parseMarketHistory(res.body);
-		if (currency !== null && PINNED_PRICE_FORMATS.has(currency)) {
-			const other = new Set(history.events.filter((e) => e.displayPrice && priceTextCurrency(e.displayPrice) !== currency).map((e) => e.historyId));
-			if (other.size > 0) {
-				for (const e of history.events) {
-					if (!other.has(e.historyId)) continue;
-					history.malformed.push({
-						historyId: e.historyId,
-						displayPrice: e.displayPrice,
-						gainOrLoss: e.type === "sale" ? "-" : e.type === "purchase" ? "+" : "",
-						reason: "other_currency"
-					});
-				}
-				const keep = (rows) => rows.filter((r) => !other.has(r.historyId));
-				history.events = keep(history.events);
-				history.sales = keep(history.sales);
-				history.purchases = keep(history.purchases);
-				history.listingEvents = keep(history.listingEvents);
-			}
-		}
-		return history;
+		return {
+			...parseMarketActionHistory(read.rows, currency),
+			totalCount: read.ended ? start + read.rows.length : void 0
+		};
 	}
 	async getOrderbook(appid, marketHashName, options = {}) {
 		const expected = this.readCurrency(options.expectedCurrency, "orderbook");
@@ -2721,6 +2809,75 @@ var MarketNamespace = class {
 			confirmationId: rawIdField(raw, "confirmation_id") ?? void 0
 		};
 	}
+	async marketAction(name, args, options) {
+		await this.session.getAccessToken();
+		const res = await this.http.get(`${URLS.community}/market/actions`, {
+			...requestControl(options),
+			responseType: "json",
+			referer: MARKET_REFERER,
+			headers: { "x-valve-request-type": "queryAction" },
+			searchParams: {
+				q: name,
+				qp: JSON.stringify(args)
+			}
+		});
+		if (res.statusCode >= 300 && res.statusCode <= 399) {
+			const err = httpError(res);
+			throw err instanceof MarketIneligibleError ? err : new SteamSessionExpiredError(`market ${name} redirected: not signed in`);
+		}
+		const data = res.body?.data;
+		if (res.statusCode !== 200) {
+			const eresult = data?.eResult;
+			if (res.statusCode !== 429 && typeof eresult === "number") throw new SteamError(`market ${name} failed (HTTP ${res.statusCode}, eResult ${eresult})`, {
+				eresult,
+				body: res.body
+			});
+			throw httpError(res);
+		}
+		if (data === void 0 || data === null || typeof data !== "object") throw new SteamError(`market ${name} answered without data`, { body: res.body });
+		return data;
+	}
+	async readActionPages(name, args, rowsOf, totalOf, options, window = {
+		start: 0,
+		count: Number.POSITIVE_INFINITY
+	}) {
+		const end = window.start + window.count;
+		const rows = [];
+		let total;
+		let totalMoved = false;
+		let ended = false;
+		let index = window.start < ACTION_FIRST_PAGE ? 0 : 1 + Math.floor((window.start - ACTION_FIRST_PAGE) / ACTION_PAGE);
+		for (let pages = 0; pages < ACTION_MAX_PAGES; pages++, index++) {
+			const start = index === 0 ? 0 : ACTION_FIRST_PAGE + (index - 1) * ACTION_PAGE;
+			if (start >= end) break;
+			const count = index === 0 ? ACTION_FIRST_PAGE : ACTION_PAGE;
+			const page = await this.marketAction(name, args(start, count), options);
+			const got = rowsOf(page);
+			if (page.eResult !== 1 || !Array.isArray(got)) throw new SteamError(`market ${name} failed (eResult ${page.eResult})`, {
+				...typeof page.eResult === "number" ? { eresult: page.eResult } : {},
+				body: page
+			});
+			const pageTotal = totalOf(page);
+			if (typeof pageTotal === "number") {
+				if (total !== void 0 && pageTotal !== total) totalMoved = true;
+				total = pageTotal;
+			}
+			got.forEach((row, i) => {
+				if (start + i >= window.start && start + i < end) rows.push(row);
+			});
+			if (page.bMore !== true || got.length === 0) {
+				ended = true;
+				break;
+			}
+		}
+		const reachedEnd = ended || end !== Number.POSITIVE_INFINITY;
+		return {
+			rows,
+			total,
+			ended,
+			complete: reachedEnd && !totalMoved
+		};
+	}
 	readCurrency(explicit, context) {
 		if (explicit === null) return null;
 		const known = this.currency;
@@ -2799,6 +2956,33 @@ function priceHistoryCurrency(prefix, suffix) {
 	const s = typeof suffix === "string" ? suffix.trim() : "";
 	if (p === "$" && s === "") return 1;
 	if (p === "" && s === "€") return 3;
+}
+function flatListing(row) {
+	const { listing, description } = row;
+	const price = wholeCents(listing.price);
+	const fee = wholeCents(listing.fee);
+	if (typeof listing.listingid !== "string" || price === null || fee === null) throw new SteamError("Malformed market listing", { body: row });
+	const name = description?.market_hash_name;
+	return {
+		...listing,
+		price,
+		fee,
+		...listing.asset ? { asset: {
+			...listing.asset,
+			...name !== void 0 ? { market_hash_name: name } : {}
+		} } : {},
+		...description ? { description } : {}
+	};
+}
+function flatBuyOrder(row) {
+	const { order, description } = row;
+	const price = wholeCents(order.price);
+	if (typeof order.buy_orderid !== "string" || price === null) throw new SteamError("Malformed market buy order", { body: row });
+	return {
+		...order,
+		price: String(price),
+		...description ? { description } : {}
+	};
 }
 function assertListingCurrency(listing, currency) {
 	const raw = listing.currencyid;
@@ -4059,6 +4243,6 @@ var SteamMobile = class extends EventEmitter {
 	}
 };
 //#endregion
-export { ANDROID_PROFILE, AccessTokenError, AuthClient, BuyOrderError, CommunityNamespace, ConfirmationError, ConfirmationManager, ConfirmationOutcomeUnknownError, CredentialSession, CurrencyMismatchError, DEFAULT_CONTEXTID, DEFAULT_MARKET_FEE_INFO, DEFAULT_POLL_FULL_UPDATE_INTERVAL, DEFAULT_POLL_INTERVAL, DEFAULT_POLL_MAX_AGE_MS, DEFAULT_RATE_LIMIT_RETRY_MS, EAuthSessionGuardType, EAuthTokenPlatformType, EAuthTokenRevokeAction, EConfirmationMethod, EConfirmationType, EOfferFilter, EResult, ESessionPersistence, ETokenRenewalType, ETradeOfferState, ETradeStatus, EscrowError, FamilyViewError, HttpClient, HttpStatusError, IOS_PROFILE, ItemServerUnavailableError, LANG, LoginError, MarketBlockedError, MarketConfirmationLimitError, MarketIneligibleError, MarketItemUnavailableError, MarketNamespace, NewDeviceError, NoMobileAuthenticatorError, OfferLimitError, OpenIdError, Poller, PrivateInventoryError, ProxyError, RATE_LIMITS, RETRY_AFTER, RateLimitError, SessionManager, SteamError, SteamMobile, SteamSessionExpiredError, SteamWebApi, TERMINAL_AUTH_ERESULTS, TRANSIENT_ERESULTS, TargetCannotTradeError, ThrottledError, TradeBanError, TradeNamespace, TradeOffer, URLS, WalletBalanceLimitError, WalletCurrencyUnknownError, WebApiClient, buyerPaysForSellerReceives, confirmOpenid, decodeJwt, decodePreviewToken, encodePreviewToken, feeInfoFromWalletInfo, feesForBuyerPays, getPriceValueAsInt, getTradeHistory, getTradeOffersSummary, getTradeStatus, isTerminalAuthEResult, isTerminalState, isTransientEResult, landingBuyerPays, loginWithCredentials, parseInventory, parseMarketHistory, parseOpenidForm, parsePartnerInventory, priceTextCurrency, resolveMobileProfile, resolveTarget, secondsUntilExpiry, sellerReceivesForBuyerPays, steamOpenidLogin, summarizeOrderbook };
+export { ANDROID_PROFILE, AccessTokenError, AuthClient, BuyOrderError, CommunityNamespace, ConfirmationError, ConfirmationManager, ConfirmationOutcomeUnknownError, CredentialSession, CurrencyMismatchError, DEFAULT_CONTEXTID, DEFAULT_MARKET_FEE_INFO, DEFAULT_POLL_FULL_UPDATE_INTERVAL, DEFAULT_POLL_INTERVAL, DEFAULT_POLL_MAX_AGE_MS, DEFAULT_RATE_LIMIT_RETRY_MS, EAuthSessionGuardType, EAuthTokenPlatformType, EAuthTokenRevokeAction, EConfirmationMethod, EConfirmationType, EOfferFilter, EResult, ESessionPersistence, ETokenRenewalType, ETradeOfferState, ETradeStatus, EscrowError, FamilyViewError, HttpClient, HttpStatusError, IOS_PROFILE, ItemServerUnavailableError, LANG, LoginError, MarketBlockedError, MarketConfirmationLimitError, MarketIneligibleError, MarketItemUnavailableError, MarketNamespace, NewDeviceError, NoMobileAuthenticatorError, OfferLimitError, OpenIdError, Poller, PrivateInventoryError, ProxyError, RATE_LIMITS, RETRY_AFTER, RateLimitError, SessionManager, SteamError, SteamMobile, SteamSessionExpiredError, SteamWebApi, TERMINAL_AUTH_ERESULTS, TRANSIENT_ERESULTS, TargetCannotTradeError, ThrottledError, TradeBanError, TradeNamespace, TradeOffer, URLS, WalletBalanceLimitError, WalletCurrencyUnknownError, WebApiClient, buyerPaysForSellerReceives, confirmOpenid, decodeJwt, decodePreviewToken, encodePreviewToken, feeInfoFromWalletInfo, feesForBuyerPays, getPriceValueAsInt, getTradeHistory, getTradeOffersSummary, getTradeStatus, isTerminalAuthEResult, isTerminalState, isTransientEResult, landingBuyerPays, loginWithCredentials, parseInventory, parseMarketActionHistory, parseMarketHistory, parseOpenidForm, parsePartnerInventory, priceTextCurrency, resolveMobileProfile, resolveTarget, secondsUntilExpiry, sellerReceivesForBuyerPays, steamOpenidLogin, summarizeOrderbook };
 
 //# sourceMappingURL=index.mjs.map

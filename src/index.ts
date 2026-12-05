@@ -94,6 +94,7 @@ export {
   type MarketListingEvent,
   type MarketPurchase,
   type MarketSale,
+  parseMarketActionHistory,
   parseMarketHistory,
   priceTextCurrency,
 } from "./market/history.js";

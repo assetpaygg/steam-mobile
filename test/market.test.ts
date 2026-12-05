@@ -275,6 +275,8 @@ describe("parseMarketHistory", () => {
         instanceID: "0",
         unOwnedContextID: "2",
         unOwnedID: "5001",
+        timeEvent: null,
+        timeListing: null,
       },
     ]);
     expect(h.malformed).toEqual([]);
@@ -369,248 +371,275 @@ describe("parseMarketHistory", () => {
   });
 });
 
+// /market/actions replies: { data: page }.
+const actionPage = (data: object, statusCode = 200) => ({ statusCode, body: { data } });
+const qp = (r: { opts: RequestOptions }) => JSON.parse(String(r.opts.searchParams!.qp));
+
 describe("MarketNamespace.getMyListings", () => {
-  const listing = (id: string, price: number, currencyid = "2003") => ({
-    listingid: id,
-    price,
-    fee: 15,
-    currencyid,
-    asset: { id: `a${id}`, appid: 730, market_hash_name: `Item ${id}`, amount: "1" },
+  const row = (id: string, price: string, currencyid = "2003") => ({
+    listing: {
+      listingid: id,
+      price,
+      fee: "15",
+      currencyid,
+      asset: { id: `a${id}`, appid: 730, amount: "1", status: 2 },
+      time_finish_hold: 0,
+    },
+    description: { appid: 730, classid: "c", market_hash_name: `Item ${id}` },
   });
+  const orderRow = (id: string, wallet_currency = 3) => ({
+    order: {
+      buy_orderid: id,
+      appid: 730,
+      hash_name: `Order ${id}`,
+      wallet_currency,
+      price: 658,
+      quantity: "1",
+      quantity_remaining: "1",
+      time_created: 1795261147,
+    },
+    description: { appid: 730, classid: "d", market_hash_name: `Order ${id}` },
+  });
+  const listings = (rows: object[], more = false, total = rows.length) =>
+    actionPage({ eResult: 1, bMore: more, rgListings: rows, cTotalListings: total });
+  const orders = (rows: object[], more = false, total = rows.length) =>
+    actionPage({ eResult: 1, bMore: more, rgBuyOrders: rows, cTotalBuyOrders: total });
 
-  it("paginates by page length; buy orders + to-confirm come from the first page only", async () => {
+  it("reads every section and the buy orders as queryActions, in the old mylistings shape", async () => {
     const { market, http } = await eur();
     http.reply(
-      {
-        body: {
-          success: true,
-          num_active_listings: 3,
-          listings: [listing("1", 100), listing("2", 200)],
-          listings_to_confirm: [listing("9", 50)],
-          buy_orders: [
-            { buy_orderid: "555", appid: 730, hash_name: "X", price: "10", wallet_currency: 3 },
-          ],
-        },
-      },
-      {
-        body: {
-          success: true,
-          num_active_listings: 3,
-          results: { listings: [listing("3", 300)] },
-          listings_to_confirm: [listing("IGNORED", 1)],
-          buy_orders: [{ buy_orderid: "IGNORED" }],
-        },
-      },
+      listings([row("1", "101")]),
+      listings([row("2", "200")]),
+      listings([row("3", "300")]),
+      orders([orderRow("9")]),
     );
-
     const r = await market.getMyListings();
-
-    expect(r.listings.map((l) => l.listingid)).toEqual(["1", "2", "3"]);
-    expect(r.listings_to_confirm.map((l) => l.listingid)).toEqual(["9"]);
-    expect(r.buy_orders.map((o) => o.buy_orderid)).toEqual(["555"]);
-    expect(r.num_active_listings).toBe(3);
-    expect(r.complete).toBe(true);
-    expect(http.requests[0]!.url).toBe("https://steamcommunity.com/market/mylistings/");
-    expect(http.requests[0]!.opts.searchParams).toEqual({
-      norender: 1,
-      currency: 3,
-      start: 0,
-      count: 100,
+    expect(http.requests.map((q) => [q.opts.searchParams!.q, qp(q)])).toEqual([
+      ["QueryMyListings", [0, 50, { bGetAllData: true, category: "active" }]],
+      ["QueryMyListings", [0, 50, { bGetAllData: true, category: "pendingconfirmation" }]],
+      ["QueryMyListings", [0, 50, { bGetAllData: true, category: "onhold" }]],
+      ["QueryMyBuyOrders", [0, 50, true]],
+    ]);
+    expect(http.requests[0]!.url).toBe("https://steamcommunity.com/market/actions");
+    expect(http.requests[0]!.opts.headers).toEqual({ "x-valve-request-type": "queryAction" });
+    expect(r.listings[0]).toMatchObject({
+      listingid: "1",
+      price: 101,
+      fee: 15,
+      asset: { id: "a1", appid: 730, amount: "1", market_hash_name: "Item 1" },
     });
-    expect(http.requests[1]!.opts.searchParams!.start).toBe(2);
+    expect(r.listings_to_confirm.map((l) => l.listingid)).toEqual(["2"]);
+    expect(r.listings_on_hold.map((l) => l.listingid)).toEqual(["3"]);
+    expect(r.buy_orders[0]).toMatchObject({
+      buy_orderid: "9",
+      hash_name: "Order 9",
+      price: "658",
+      quantity_remaining: "1",
+    });
+    expect(r.num_active_listings).toBe(1);
+    expect(r.complete).toBe(true);
+    expect(market.walletCurrencyVerified).toBe(true);
   });
 
-  it("dedupes a listing that shifted onto the next page and flags the census incomplete", async () => {
+  it("pages 50 at 0, then 25 at 50 + 25k, while Steam says there is more", async () => {
     const { market, http } = await eur();
+    const many = (from: number, n: number) =>
+      Array.from({ length: n }, (_, i) => row(String(from + i), "10"));
     http.reply(
-      {
-        body: {
-          success: true,
-          num_active_listings: 3,
-          listings: [listing("1", 1), listing("2", 2)],
-        },
-      },
-      { body: { success: true, num_active_listings: 3, listings: [listing("2", 2)] } },
+      listings(many(0, 50), true, 80),
+      listings(many(50, 25), true, 80),
+      listings(many(75, 5), false, 80),
+      listings([]),
+      listings([]),
+      orders([]),
     );
     const r = await market.getMyListings();
-    expect(r.listings.map((l) => l.listingid)).toEqual(["1", "2"]);
-    expect(r.complete).toBe(false);
+    expect(http.requests.slice(0, 3).map((q) => qp(q).slice(0, 2))).toEqual([
+      [0, 50],
+      [50, 25],
+      [75, 25],
+    ]);
+    expect(r.listings).toHaveLength(80);
+    expect(r.num_active_listings).toBe(80);
+    expect(r.complete).toBe(true);
   });
 
-  it("stops on an empty page even if the total says more, and is then incomplete", async () => {
+  it("is incomplete when a total moved between pages or does not match the rows", async () => {
     const { market, http } = await eur();
-    http.reply({ body: { success: true, num_active_listings: 5, listings: [] } });
-    const r = await market.getMyListings();
-    expect(r.listings).toEqual([]);
-    expect(r.complete).toBe(false);
-    expect(http.requests).toHaveLength(1);
+    http.reply(
+      listings([row("1", "10")], true, 2),
+      listings([row("2", "10")], false, 3),
+      listings([]),
+      listings([]),
+      orders([]),
+    );
+    expect((await market.getMyListings()).complete).toBe(false);
+    http.reply(listings([]), listings([]), listings([]), orders([orderRow("1")], false, 2));
+    expect((await market.getMyListings()).complete).toBe(false);
   });
 
-  it("refuses to read listings without a known currency, before any request", async () => {
+  it("refuses listings or buy orders in another currency; null skips the checks", async () => {
+    const { market, http } = await eur();
+    http.reply(listings([row("1", "10", "2001")]), listings([]), listings([]), orders([]));
+    await expect(market.getMyListings()).rejects.toBeInstanceOf(CurrencyMismatchError);
+    http.reply(listings([]), listings([]), listings([]), orders([orderRow("1", 1)]));
+    await expect(market.getMyListings()).rejects.toBeInstanceOf(CurrencyMismatchError);
+    http.reply(listings([row("1", "10", "2001")]), listings([]), listings([]), orders([]));
+    expect((await market.getMyListings({ currency: null })).listings).toHaveLength(1);
+  });
+
+  it("refuses to read without a known currency, before any request", async () => {
     const { market, http } = makeMarket();
     await expect(market.getMyListings()).rejects.toBeInstanceOf(WalletCurrencyUnknownError);
     expect(http.requests).toHaveLength(0);
   });
 
-  it("skips the currency (and its checks) only when explicitly told to with null", async () => {
-    const { market, http } = makeMarket();
-    http.reply({
-      body: {
-        success: true,
-        num_active_listings: 1,
-        listings: [listing("1", 1, "2001")],
-        buy_orders: [{ buy_orderid: "1", wallet_currency: 1 }],
-      },
-    });
-    const r = await market.getMyListings({ currency: null });
-    expect(r.listings).toHaveLength(1);
-    expect(http.requests[0]!.opts.searchParams!.currency).toBeUndefined();
-  });
-
-  it("refuses buy orders or listings in another currency", async () => {
-    const a = await eur();
-    a.http.reply({
-      body: {
-        success: true,
-        num_active_listings: 0,
-        buy_orders: [{ buy_orderid: "1", wallet_currency: 1 }],
-      },
-    });
-    await expect(a.market.getMyListings()).rejects.toBeInstanceOf(CurrencyMismatchError);
-
-    const b = await eur();
-    b.http.reply({
-      body: { success: true, num_active_listings: 1, listings: [listing("1", 1, "2001")] },
-    });
-    await expect(b.market.getMyListings()).rejects.toBeInstanceOf(CurrencyMismatchError);
-
-    const c = await eur();
-    c.http.reply({
-      body: { success: true, num_active_listings: 0, buy_orders: [{ buy_orderid: "1" }] },
-    });
-    await expect(c.market.getMyListings()).rejects.toBeInstanceOf(CurrencyMismatchError);
-  });
-
-  it("refuses an explicit currency different from the wallet's", async () => {
+  it("fails the read on a listing whose money is not whole cents", async () => {
     const { market, http } = await eur();
-    await expect(market.getMyListings({ currency: 1 })).rejects.toBeInstanceOf(
-      CurrencyMismatchError,
-    );
-    expect(http.requests).toHaveLength(0);
+    http.reply(listings([row("1", "1.5")]));
+    await expect(market.getMyListings()).rejects.toThrow(/Malformed market listing/);
   });
 
-  it("flags the census incomplete when the total moved between pages", async () => {
+  it("types a redirect as a lost session, eResult refusals and 429s by their cause", async () => {
     const { market, http } = await eur();
-    const page1 = Array.from({ length: 100 }, (_, i) => listing(String(i), 1));
-    http.reply(
-      { body: { success: true, num_active_listings: 101, listings: page1, buy_orders: [] } },
-      { body: { success: true, num_active_listings: 100, listings: [], buy_orders: [] } },
-    );
-    const r = await market.getMyListings();
-    expect(r.listings).toHaveLength(100);
-    expect(r.num_active_listings).toBe(100);
-    expect(r.complete).toBe(false);
-  });
-
-  it("flags the census incomplete without a buy_orders array, and keeps listings_on_hold", async () => {
-    const { market, http } = await eur();
-    http.reply({
-      body: { success: true, num_active_listings: 0, listings_on_hold: [listing("h", 5)] },
-    });
-    const r = await market.getMyListings();
-    expect(r.complete).toBe(false);
-    expect(r.listings_on_hold.map((l) => l.listingid)).toEqual(["h"]);
-  });
-
-  it("refuses a listing that does not state its currency", async () => {
-    const { market, http } = await eur();
-    const bare = { listingid: "1", price: 1, fee: 1, asset: { id: "a", appid: 730 } };
-    http.reply({
-      body: { success: true, num_active_listings: 1, listings: [bare], buy_orders: [] },
-    });
-    await expect(market.getMyListings()).rejects.toBeInstanceOf(CurrencyMismatchError);
-  });
-
-  it("throws on success=false and classifies a 429", async () => {
-    const { market, http } = await eur();
-    http.reply({ body: { success: false } }, { statusCode: 429 });
-    await expect(market.getMyListings()).rejects.toThrow(/mylistings/);
+    http.reply({ statusCode: 302, headers: { location: "https://steamcommunity.com/market/" } });
+    await expect(market.getMyListings()).rejects.toBeInstanceOf(SteamSessionExpiredError);
+    http.reply(actionPage({ eResult: 8, bMore: false, rgListings: [] }, 400));
+    await expect(market.getMyListings()).rejects.toMatchObject({ eresult: 8 });
+    http.reply({ statusCode: 429 });
     await expect(market.getMyListings()).rejects.toBeInstanceOf(RateLimitError);
+    http.reply(actionPage({ eResult: 2, bMore: false, rgListings: [] }));
+    await expect(market.getMyListings()).rejects.toMatchObject({ eresult: 2 });
   });
 
-  it("passes abort and timeout controls to every page request", async () => {
+  it("passes abort and timeout controls to every request", async () => {
     const { market, http } = await eur();
     const signal = new AbortController().signal;
-    http.reply({ body: { success: true, num_active_listings: 0 } });
+    http.reply(listings([]), listings([]), listings([]), orders([]));
     await market.getMyListings({ signal, timeoutMs: 15000 });
-    expect(http.requests[0]!.opts.signal).toBe(signal);
-    expect(http.requests[0]!.opts.timeoutMs).toBe(15000);
+    for (const r of http.requests) {
+      expect(r.opts.signal).toBe(signal);
+      expect(r.opts.timeoutMs).toBe(15000);
+    }
   });
 });
 
 describe("MarketNamespace.getMyHistory", () => {
-  it("defaults to count=500 and passes start for pagination", async () => {
-    const { market, http } = await eur();
-    http.reply({ body: HISTORY_BODY }, { body: HISTORY_BODY });
-
-    const h = await market.getMyHistory();
-    await market.getMyHistory({ count: 100, start: 500 });
-
-    expect(h.sales).toHaveLength(1);
-    expect(http.requests[0]!.url).toBe("https://steamcommunity.com/market/myhistory");
-    expect(http.requests[0]!.opts.searchParams).toEqual({ count: 500, start: undefined });
-    expect(http.requests[1]!.opts.searchParams).toEqual({ count: 100, start: 500 });
+  const purchase = (listingid: string, time: number, paid = "61", currencyid = "2003") => ({
+    listing: {
+      listingid,
+      asset: {
+        appid: 730,
+        contextid: "2",
+        id: `a${listingid}`,
+        classid: "c1",
+        instanceid: "i1",
+        unowned_id: `a${listingid}`,
+        unowned_contextid: "16",
+      },
+    },
+    description: {
+      classid: "c1",
+      name: "M249 | Submerged",
+      market_hash_name: "M249 | Submerged (FN)",
+    },
+    purchase: { paid_amount: paid, paid_fee: "9", currencyid, added_tax: "1" },
+    event_type: 4,
+    time_event: time,
+    time_listing: time - 1000,
   });
+  const sale = (listingid: string, time: number, received = "225", id = "2003") => ({
+    listing: { listingid, asset: { appid: 730, contextid: "2", id: `s${listingid}` } },
+    description: { classid: "c2", market_hash_name: "Sold Thing" },
+    purchase: { received_amount: received, received_currencyid: id },
+    event_type: 3,
+    time_event: time,
+  });
+  const events = (rows: object[], more = false) =>
+    actionPage({ eResult: 1, bMore: more, rgEvents: rows });
 
-  it("sets rows priced in another currency aside instead of returning them as money", async () => {
-    const { market, http } = await usd();
-    http.reply({ body: HISTORY_BODY });
+  it("reads 50 rows at 0 and maps purchases (amount + fee + tax) and sales", async () => {
+    const { market, http } = await eur();
+    http.reply(events([purchase("11", 1795414556730), sale("12", 1795414000000)]));
     const h = await market.getMyHistory();
-    expect(h.events).toHaveLength(0);
-    expect(h.sales).toHaveLength(0);
-    expect(h.purchases).toHaveLength(0);
-    expect(h.malformed.map((r) => [r.historyId, r.gainOrLoss, r.reason])).toEqual([
-      ["history_row_1001_1002", "-", "other_currency"],
-      ["history_row_2001_2002", "+", "other_currency"],
-      ["history_row_3001_3002", "", "other_currency"],
+    expect(http.requests[0]!.opts.searchParams!.q).toBe("QueryMyHistory");
+    expect(qp(http.requests[0]!)).toEqual([0, 50]);
+    expect(h.purchases).toEqual([
+      {
+        historyId: "history_row_11_1795414556730",
+        listingid: "11",
+        eventid: "1795414556730",
+        itemName: "M249 | Submerged",
+        gameName: "",
+        listedOn: new Date(1795414555730).toISOString(),
+        actedOn: new Date(1795414556730).toISOString(),
+        displayPrice: "",
+        priceInCents: 71,
+        paidAmount: 71,
+        type: "purchase",
+        marketName: "M249 | Submerged (FN)",
+        appID: 730,
+        contextID: "2",
+        assetID: "a11",
+        classID: "c1",
+        instanceID: "i1",
+        unOwnedContextID: "16",
+        unOwnedID: "a11",
+        timeEvent: 1795414556730,
+        timeListing: 1795414555730,
+      },
     ]);
+    expect(h.sales[0]).toMatchObject({ receivedAmount: 225, assetID: "s12", type: "sale" });
+    expect(h.events.map((e) => e.type)).toEqual(["purchase", "sale"]);
+    expect(h.totalCount).toBe(2);
   });
 
-  it("keeps the rows in the wallet's currency when the page mixes currencies", async () => {
+  it("reads a window as the 50/25 pages that cover it, and leaves the total open while more remain", async () => {
     const { market, http } = await eur();
-    const usdRow = SALE_ROW.replace("2,25€", "$2.25").replaceAll(
-      "history_row_1001_1002",
-      "history_row_9_9",
+    const rows = (from: number, n: number) =>
+      Array.from({ length: n }, (_, i) => purchase(String(from + i), 1_000_000 + from + i));
+    http.reply(events(rows(50, 25), true), events(rows(75, 25), true));
+    const h = await market.getMyHistory({ start: 60, count: 30 });
+    expect(http.requests.map((q) => qp(q))).toEqual([
+      [50, 25],
+      [75, 25],
+    ]);
+    expect(h.events.map((e) => e.listingid)).toEqual(
+      Array.from({ length: 30 }, (_, i) => String(60 + i)),
     );
-    http.reply({ body: { ...HISTORY_BODY, results_html: SALE_ROW + usdRow } });
-    const h = await market.getMyHistory();
-    expect(h.sales.map((r) => r.historyId)).toEqual(["history_row_1001_1002"]);
-    expect(h.malformed.map((r) => [r.historyId, r.reason])).toEqual([
-      ["history_row_9_9", "other_currency"],
-    ]);
+    expect(h.totalCount).toBeUndefined();
   });
 
-  it("never returns a row with unrecognized currency markers as money", async () => {
+  it("sets aside rows in another currency, without a price, or at 0", async () => {
     const { market, http } = await eur();
-    http.reply({
-      body: { ...HISTORY_BODY, results_html: SALE_ROW.replace("2,25€", "CDN$ 3.10") },
-    });
+    http.reply(
+      events([
+        purchase("1", 1001, "61", "2001"),
+        sale("2", 1002, "0"),
+        { ...purchase("3", 1003), purchase: { currencyid: "2003" } },
+        purchase("4", 1004),
+      ]),
+    );
     const h = await market.getMyHistory();
-    expect(h.sales).toHaveLength(0);
-    expect(h.malformed[0]?.reason).toBe("other_currency");
+    expect(h.malformed.map((m) => [m.historyId, m.reason, m.gainOrLoss])).toEqual([
+      ["history_row_1_1001", "other_currency", "+"],
+      ["history_row_2_1002", "zero_price", "-"],
+      ["history_row_3_1003", "missing_price", "+"],
+    ]);
+    expect(h.purchases.map((p) => p.listingid)).toEqual(["4"]);
   });
 
   it("refuses without a known currency; null skips the check", async () => {
     const { market, http } = makeMarket();
     await expect(market.getMyHistory()).rejects.toBeInstanceOf(WalletCurrencyUnknownError);
-    http.reply({ body: HISTORY_BODY });
-    expect((await market.getMyHistory({ currency: null })).sales).toHaveLength(1);
+    http.reply(events([purchase("1", 1001, "61", "2001")]));
+    expect((await market.getMyHistory({ currency: null })).purchases).toHaveLength(1);
   });
 
-  it("throws on success=false", async () => {
+  it("throws on a refused page", async () => {
     const { market, http } = await eur();
-    http.reply({ body: { success: false } });
-    await expect(market.getMyHistory()).rejects.toThrow(/myhistory/);
+    http.reply(actionPage({ eResult: 8, bMore: false, rgEvents: [] }, 400));
+    await expect(market.getMyHistory()).rejects.toThrow(/QueryMyHistory/);
   });
 });
 
@@ -809,50 +838,35 @@ describe("MarketNamespace.getPriceHistory / getMarketItemDetails", () => {
 });
 
 describe("MarketNamespace.getMarketWalletInfo", () => {
-  const page = (info: object, steamId: string | false = OWN_STEAMID) =>
-    `<html><script>var g_steamID = ${steamId === false ? "false" : `"${steamId}"`};\nvar g_rgWalletInfo = ${JSON.stringify(info)};\nvar other = 1;</script></html>`;
+  const billing = (wallet_info: object | undefined, success = true) =>
+    actionPage({ success, account_name: "x", ...(wallet_info ? { wallet_info } : {}) });
 
-  it("parses g_rgWalletInfo from the market page rendered for this account", async () => {
+  it("returns QueryUserBillingInfo's wallet_info", async () => {
     const { market, http } = await eur();
-    const info = {
-      wallet_currency: 3,
-      wallet_fee: 1,
-      wallet_fee_minimum: 1,
-      wallet_fee_percent: "0.05",
-      wallet_publisher_fee_percent_default: "0.10",
-      wallet_fee_base: 0,
-      wallet_max_balance: 200000,
-    };
-    http.reply({ body: page(info) });
+    const info = { wallet_currency: 3, wallet_fee_percent: "0.05", wallet_max_balance: "170000" };
+    http.reply(billing(info));
     expect(await market.getMarketWalletInfo()).toEqual(info);
-    expect(http.requests[0]!.url).toBe("https://steamcommunity.com/market/");
-  });
-
-  it("refuses a logged-out page (its default wallet is USD) or another account's", async () => {
-    const a = await eur();
-    a.http.reply({ body: page({ wallet_currency: 1 }, false) });
-    await expect(a.market.getMarketWalletInfo()).rejects.toBeInstanceOf(SteamSessionExpiredError);
-    const b = await eur();
-    b.http.reply({ body: page({ wallet_currency: 3 }, "76561198000000999") });
-    await expect(b.market.getMarketWalletInfo()).rejects.toBeInstanceOf(SteamSessionExpiredError);
+    expect(http.requests[0]!.opts.searchParams).toEqual({ q: "QueryUserBillingInfo", qp: "[]" });
   });
 
   it("never learns the currency, and refuses one different from the known currency", async () => {
-    const a = makeMarket();
-    a.http.reply({ body: page({ wallet_currency: 1 }) });
-    await a.market.getMarketWalletInfo();
-    expect(a.market.walletCurrency).toBeUndefined();
-
-    const b = await eur();
-    b.http.reply({ body: page({ wallet_currency: 1 }) });
-    await expect(b.market.getMarketWalletInfo()).rejects.toBeInstanceOf(CurrencyMismatchError);
-    expect(b.market.walletCurrency).toBe(3);
+    const fresh = makeMarket();
+    fresh.http.reply(billing({ wallet_currency: 1 }));
+    await fresh.market.getMarketWalletInfo();
+    expect(fresh.market.walletCurrency).toBeUndefined();
+    const { market, http } = await eur();
+    http.reply(billing({ wallet_currency: 1 }));
+    await expect(market.getMarketWalletInfo()).rejects.toBeInstanceOf(CurrencyMismatchError);
   });
 
-  it("throws when the page carries no wallet info", async () => {
+  it("throws without wallet info, and on a redirect (not signed in)", async () => {
     const { market, http } = await eur();
-    http.reply({ body: `<html>var g_steamID = "${OWN_STEAMID}";</html>` });
-    await expect(market.getMarketWalletInfo()).rejects.toThrow(/g_rgWalletInfo/);
+    http.reply(billing(undefined));
+    await expect(market.getMarketWalletInfo()).rejects.toThrow(/no wallet info/);
+    http.reply(billing({ wallet_currency: 3 }, false));
+    await expect(market.getMarketWalletInfo()).rejects.toThrow(/no wallet info/);
+    http.reply({ statusCode: 302, headers: { location: "https://steamcommunity.com/market/" } });
+    await expect(market.getMarketWalletInfo()).rejects.toBeInstanceOf(SteamSessionExpiredError);
   });
 });
 
@@ -1498,15 +1512,10 @@ describe("MarketNamespace wallet currency", () => {
     expect(market.walletCurrency).toBeUndefined();
   });
 
-  it("sends the known currency with mylistings and createbuyorder", async () => {
+  it("sends the known currency with createbuyorder", async () => {
     const { market, http } = await usd();
-    http.reply(
-      { body: { success: true, num_active_listings: 0, listings: [] } },
-      { body: JSON.stringify({ success: 1, buy_orderid: "1" }) },
-    );
-    await market.getMyListings();
+    http.reply({ body: JSON.stringify({ success: 1, buy_orderid: "1" }) });
     await market.createBuyOrder({ appid: 730, marketHashName: "X", priceTotal: 5, quantity: 1 });
-    expect(http.requests[0]!.opts.searchParams!.currency).toBe(1);
-    expect(http.requests[1]!.opts.form!.currency).toBe(1);
+    expect(http.requests[0]!.opts.form!.currency).toBe(1);
   });
 });

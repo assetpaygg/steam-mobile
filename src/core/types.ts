@@ -163,6 +163,109 @@ export interface RawMarketHistoryResponse {
   [key: string]: unknown;
 }
 
+// The market's RPC endpoint (/market/actions, Steam's market site since Dec 2026): a query is
+// GET ?q=<action>&qp=<JSON args>, answered { data, metrics }. Every paged action takes 50 rows at
+// start 0 and exactly 25 after (start = 50 + 25k); any other window answers HTTP 400 eResult 8.
+export interface RawMarketActionResponse<T> {
+  data?: T;
+  metrics?: unknown;
+  [key: string]: unknown;
+}
+
+// QueryMyListings row. Money is cents as strings, in currencyid - 2000 (2001 = USD, 2003 = EUR).
+export interface RawMarketActionListingRow {
+  listing: {
+    listingid: string;
+    price: string | number;
+    fee: string | number;
+    currencyid?: string | number;
+    asset?: { appid: number; id: string; amount: string; [key: string]: unknown };
+    [key: string]: unknown;
+  };
+  description?: RawDescription;
+  [key: string]: unknown;
+}
+
+export interface RawMarketActionListingsPage {
+  eResult?: number;
+  bMore?: boolean;
+  rgListings?: RawMarketActionListingRow[];
+  cTotalListings?: number;
+  [key: string]: unknown;
+}
+
+// QueryMyBuyOrders row: the order (price per unit, a number here) and the item's description.
+export interface RawMarketActionBuyOrderRow {
+  order: {
+    buy_orderid: string;
+    appid: number;
+    hash_name: string;
+    wallet_currency: number;
+    price: string | number;
+    quantity: string;
+    quantity_remaining: string;
+    time_created?: number;
+    [key: string]: unknown;
+  };
+  description?: RawDescription;
+  [key: string]: unknown;
+}
+
+export interface RawMarketActionBuyOrdersPage {
+  eResult?: number;
+  bMore?: boolean;
+  rgBuyOrders?: RawMarketActionBuyOrderRow[];
+  cTotalBuyOrders?: number;
+  [key: string]: unknown;
+}
+
+// QueryMyHistory event. event_type 4 = a purchase (paid_amount + paid_fee + added_tax in
+// currencyid - 2000), 3 = a sale (received_amount in received_currencyid - 2000). Times in ms.
+export interface RawMarketActionHistoryEvent {
+  listing?: {
+    listingid?: string;
+    asset?: {
+      appid?: number;
+      contextid?: string;
+      id?: string;
+      classid?: string;
+      instanceid?: string;
+      unowned_id?: string;
+      unowned_contextid?: string;
+      [key: string]: unknown;
+    };
+    [key: string]: unknown;
+  };
+  description?: RawDescription;
+  purchase?: {
+    paid_amount?: string;
+    paid_fee?: string;
+    added_tax?: string;
+    currencyid?: string;
+    received_amount?: string;
+    received_currencyid?: string;
+    [key: string]: unknown;
+  };
+  event_type?: number;
+  time_event?: number;
+  time_listing?: number;
+  [key: string]: unknown;
+}
+
+export interface RawMarketActionHistoryPage {
+  eResult?: number;
+  bMore?: boolean;
+  rgEvents?: RawMarketActionHistoryEvent[];
+  [key: string]: unknown;
+}
+
+// QueryUserBillingInfo: wallet_info is the old page's g_rgWalletInfo.
+export interface RawUserBillingInfo {
+  success?: boolean;
+  wallet_info?: RawMarketWalletInfo;
+  [key: string]: unknown;
+}
+
 // /market/orderbook payload. Depth is flat [price, qty, price, qty, …] in integer cents / counts:
 // sells ascending (best ask first), buys descending (best bid first). amtMinSellOrder / amtMaxBuyOrder
 // are the best ask / bid, null when that side is empty. Prices are in the wallet currency

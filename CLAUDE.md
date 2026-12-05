@@ -74,11 +74,13 @@ namespaces:
   scrape, API key) + `confirmations.ts` (`ConfirmationManager`: mobileconf engine, `m=react`, time
   offset, per-request HMAC timestamp dedup).
 - `bot.market` (`src/market/`) — `MarketNamespace`, ported from SCM-autoseller's `SteamApi`: listings
-  (`sellitem`/`removelisting`/`mylistings`), the 3-step `createbuyorder` flow (406 → mobile
+  (`sellitem`/`removelisting`; listings, buy orders, history and wallet info through the new
+  market site's `/market/actions` queries, paged 50 then 25), the 3-step `createbuyorder` flow (406 → mobile
   confirmation → finalize, never retried per step), order book, price history, search, wallet
   (`IUserAccountService/GetClientWalletDetails`), and batched market confirmations.
-  `history.ts` parses the rendered `/market/myhistory` HTML with regex stand-ins for the cheerio
-  selectors (no cheerio dependency); `prices.ts` is Steam's `GetPriceValueAsInt`.
+  `history.ts` maps `QueryMyHistory` events (`parseMarketActionHistory`) and still parses the old
+  rendered `/market/myhistory` HTML with regex stand-ins for the cheerio selectors (no cheerio
+  dependency); `prices.ts` is Steam's `GetPriceValueAsInt`.
 
 **Shared (`src/core/`)** — `enums.ts`, `errors.ts` (everything extends `SteamError`), `types.ts` (raw
 Steam JSON shapes), `constants.ts` (endpoints, renewal thresholds), `rateLimits.ts`, `paginate.ts`,
