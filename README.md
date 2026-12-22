@@ -376,6 +376,8 @@ Returns the offers that contain **all** of the given items, as a `Promise<TradeO
 - `contextid` — Optional. The context id (default `"2"`).
 - `options`
   - `tradableOnly` — Optional. If `true`, only tradable items are returned (default `false`).
+  - `timeoutMs` — Optional. Timeout per HTTP request, so per page (default 50s).
+  - `signal` — Optional. An `AbortSignal`; use `AbortSignal.timeout(ms)` for a deadline on the whole call.
 
 Loads a **partner's** inventory through the trade-offer page (`/tradeoffer/new/partnerinventory/`),
 which is the reliable way to see a partner's items — including trade-protected ones that the public

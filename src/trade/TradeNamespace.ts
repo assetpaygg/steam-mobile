@@ -15,7 +15,7 @@ import { RETRY_AFTER } from "../core/rateLimits.js";
 import { resolveTarget } from "../core/target.js";
 import type { OfferTarget, RawAsset, RawCEconTradeOffer } from "../core/types.js";
 import { httpError } from "../http/checkers.js";
-import type { HttpClient } from "../http/HttpClient.js";
+import { type HttpClient, type RequestControl, requestControl } from "../http/HttpClient.js";
 import { inventoryFailureError } from "../http/tradePageError.js";
 import type { WebApiClient } from "../http/webApi.js";
 import {
@@ -48,6 +48,10 @@ export interface EscrowHold {
   me: EscrowSide;
   them: EscrowSide;
   both: EscrowSide;
+}
+
+export interface PartnerInventoryOptions extends RequestControl {
+  tradableOnly?: boolean;
 }
 
 interface RawEscrowResponse {
@@ -268,9 +272,10 @@ export class TradeNamespace extends EventEmitter<TradeEvents> {
     target: OfferTarget,
     appid: number,
     contextid: string = DEFAULT_CONTEXTID,
-    options: { tradableOnly?: boolean } = {},
+    options: PartnerInventoryOptions = {},
   ): Promise<EconItem[]> {
     const tradableOnly = options.tradableOnly ?? false;
+    const control = requestControl(options);
     await this.session.getAccessToken();
     const { steamId, token } = resolveTarget(target);
     const sessionid = await this.http.getSessionId();
@@ -281,6 +286,7 @@ export class TradeNamespace extends EventEmitter<TradeEvents> {
       const res = await this.http.get<RawPartnerInventoryResponse>(
         `${URLS.community}/tradeoffer/new/partnerinventory/`,
         {
+          ...control,
           responseType: "json",
           searchParams: {
             sessionid,
@@ -299,7 +305,13 @@ export class TradeNamespace extends EventEmitter<TradeEvents> {
       if (res.statusCode === 500 && body?.error) throw parseStrError(body.error);
       if (res.statusCode !== 200) throw httpError(res, RETRY_AFTER.partnerInventory);
       if (!body?.success) {
-        throw await inventoryFailureError(this.http, steamId, token, body?.error ?? body?.Error);
+        throw await inventoryFailureError(
+          this.http,
+          steamId,
+          token,
+          body?.error ?? body?.Error,
+          control,
+        );
       }
 
       // Continue only when more_start actually advances, else a stuck cursor loops forever.

@@ -168,6 +168,7 @@ export type {
 export {
   type EscrowHold,
   type EscrowSide,
+  type PartnerInventoryOptions,
   TradeNamespace,
 } from "./trade/TradeNamespace.js";
 export {

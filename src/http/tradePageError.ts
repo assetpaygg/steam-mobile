@@ -2,7 +2,7 @@ import SteamID from "steamid";
 import { URLS } from "../core/constants.js";
 import type { SteamError } from "../core/errors.js";
 import { parseStrError } from "../core/parseStrError.js";
-import type { HttpClient } from "./HttpClient.js";
+import type { HttpClient, RequestControl } from "./HttpClient.js";
 
 // Scrape <div id="error_msg">…</div> from the trade page — the richer "their inventory is private",
 // "trade-banned", "limited account" etc. message Steam shows the user. Regex matches McKay's
@@ -11,10 +11,12 @@ export async function fetchTradePageErrorMessage(
   http: HttpClient,
   steamId: string,
   token?: string | undefined,
+  control?: RequestControl,
 ): Promise<string | undefined> {
   const accountId = new SteamID(steamId).accountid;
   const url = `${URLS.community}/tradeoffer/new/?partner=${accountId}${token ? `&token=${token}` : ""}`;
   const res = await http.get<string>(url, {
+    ...control,
     responseType: "text",
     headers: { Referer: `${URLS.community}/profiles/${steamId}` },
   });
@@ -31,8 +33,12 @@ export async function inventoryFailureError(
   steamId: string,
   token: string | undefined,
   bodyMessage: string | undefined,
+  control?: RequestControl,
 ): Promise<SteamError> {
-  const scraped = await fetchTradePageErrorMessage(http, steamId, token).catch(() => undefined);
+  const scraped = await fetchTradePageErrorMessage(http, steamId, token, control).catch(() => {
+    control?.signal?.throwIfAborted();
+    return undefined;
+  });
   const message = scraped ?? bodyMessage ?? "Failed to load inventory";
   return parseStrError(message);
 }

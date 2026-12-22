@@ -1277,18 +1277,21 @@ function checkCommunityError(html) {
 }
 //#endregion
 //#region src/http/tradePageError.ts
-async function fetchTradePageErrorMessage(http, steamId, token) {
+async function fetchTradePageErrorMessage(http, steamId, token, control) {
 	const accountId = new SteamID(steamId).accountid;
 	const url = `${URLS.community}/tradeoffer/new/?partner=${accountId}${token ? `&token=${token}` : ""}`;
 	const res = await http.get(url, {
+		...control,
 		responseType: "text",
 		headers: { Referer: `${URLS.community}/profiles/${steamId}` }
 	});
 	if (res.statusCode !== 200) return void 0;
 	return res.body.match(/<div id="error_msg">\s*([^<]+)\s*<\/div>/)?.[1]?.replace(/\s+/g, " ").trim() || void 0;
 }
-async function inventoryFailureError(http, steamId, token, bodyMessage) {
-	return parseStrError(await fetchTradePageErrorMessage(http, steamId, token).catch(() => void 0) ?? bodyMessage ?? "Failed to load inventory");
+async function inventoryFailureError(http, steamId, token, bodyMessage, control) {
+	return parseStrError(await fetchTradePageErrorMessage(http, steamId, token, control).catch(() => {
+		control?.signal?.throwIfAborted();
+	}) ?? bodyMessage ?? "Failed to load inventory");
 }
 //#endregion
 //#region src/market/prices.ts
@@ -4105,6 +4108,7 @@ var TradeNamespace = class extends EventEmitter {
 	}
 	async getInventory(target, appid, contextid = "2", options = {}) {
 		const tradableOnly = options.tradableOnly ?? false;
+		const control = requestControl(options);
 		await this.session.getAccessToken();
 		const { steamId, token } = resolveTarget(target);
 		const sessionid = await this.http.getSessionId();
@@ -4112,6 +4116,7 @@ var TradeNamespace = class extends EventEmitter {
 		const referer = `${URLS.community}/tradeoffer/new/?partner=${accountId}${token ? `&token=${token}` : ""}`;
 		return paginate(async (start) => {
 			const res = await this.http.get(`${URLS.community}/tradeoffer/new/partnerinventory/`, {
+				...control,
 				responseType: "json",
 				searchParams: {
 					sessionid,
@@ -4127,7 +4132,7 @@ var TradeNamespace = class extends EventEmitter {
 			const body = res.body;
 			if (res.statusCode === 500 && body?.error) throw parseStrError(body.error);
 			if (res.statusCode !== 200) throw httpError(res, RETRY_AFTER.partnerInventory);
-			if (!body?.success) throw await inventoryFailureError(this.http, steamId, token, body?.error ?? body?.Error);
+			if (!body?.success) throw await inventoryFailureError(this.http, steamId, token, body?.error ?? body?.Error, control);
 			const next = body.more && typeof body.more_start === "number" && body.more_start > (start ?? 0) ? body.more_start : void 0;
 			return {
 				items: parsePartnerInventory(body, contextid, tradableOnly),
